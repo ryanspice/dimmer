@@ -3,15 +3,15 @@
 [![Windows build](https://github.com/ryanspice/dimmer/actions/workflows/build.yml/badge.svg)](https://github.com/ryanspice/dimmer/actions/workflows/build.yml)
 [![Source version](https://img.shields.io/badge/source%20version-0.1.0-blue)](#build-and-run)
 
-Dim the whole Windows display from the system tray, including below the monitor's lowest brightness setting. The tray opens one small Mica flyout. The dimming layer is separate from the controls: it is designed to sit above the desktop without taking focus or intercepting clicks.
+Dim the whole Windows display from the system tray, including below the monitor's lowest brightness setting. The tray normally opens one small Mica flyout. A basic tray stays available if Windows cannot supply the WinUI application factory at startup. The dimming layer is separate from the controls: it is designed to sit above the desktop without taking focus or intercepting clicks.
 
-**Status:** Windows x64 source preview **0.1.0**, developed and tested on Windows 11. There is no signed installer or packaged release yet. On the Surface Book and desktop PC, Windows confirmed tray registration and a test button received a click through a temporary shade. See [startup checks and measurements](docs/Windows-verification.md). Full taskbar, touch, docking and matched old-app comparisons remain open.
+**Status** — Windows x64 source preview **0.1.0**, developed and tested on Windows 11. There is no signed installer or packaged release yet. On the Surface Book and desktop PC, Windows confirmed tray registration and a test button received a click through a temporary shade. See [startup checks and measurements](docs/Windows-verification.md). Full taskbar, touch, docking and matched old-app comparisons remain open.
 
 ## Why I built it
 
 I bought a Surface Book with a broken backlight and have relied on dimming tools ever since. The tools helped me keep using the machine, but they never worked quite the way I wanted: the taskbar could sit outside the dim layer and display changes could leave things out of sync. Dimmer is a software workaround, not a repair for a failed backlight. The replacement should just dim the screen: Start, the tray and the apps underneath should still receive every click. The only visible app window should be the controls I asked to open.
 
-The other goal is idle cost. A static shade doesn't need to capture the desktop or redraw on a timer. This project uses small, event-driven layers so there is something concrete to compare against the old setup. A 90% reduction in measurable idle CPU cost is a target, **not a benchmark result**.
+The other goal is idle cost. A static shade doesn't need to capture the desktop or redraw on a timer. This project uses small, event-driven layers so there is something concrete to compare against the old setup. The 90% idle CPU reduction remains an unverified target. On the Surface Book, the local Release app used 0.015625 CPU seconds over 30.247 seconds of idle time, with a mean working set of 95.24 MiB. This sample has no matching run of the old app.
 
 ## What it does
 
@@ -51,13 +51,16 @@ Exit any running copy of **this** app before the smoke test. The test boots WinU
 
 ### Desktop checks
 
-Run the checks below in an unlocked Windows session with the .NET 8 desktop runtime. The startup check briefly registers a test icon and injects the early activation failure. The input check uses a temporary 2% shade. Click the test button once. It clears on click or after 45 seconds.
+Run the checks below in an unlocked Windows session with the .NET 8 desktop runtime. The startup check briefly registers a test icon and injects the early activation failure. The input check uses a temporary 2% shade. Click the test button once. It clears on click or after 45 seconds. The bounds check resizes its own shade, then verifies that a local settings notification restores full coverage. The optional 40-second sample measures the test process with its shade off, at 2%, and off again. Neither check changes Windows display settings.
 
 ~~~powershell
 dotnet build .\tests\DesktopChecks.csproj -c Release
 $checks = '.\tests\bin\Release\net8.0-windows\DesktopChecks.exe'
 & $checks --startup
 & $checks --input
+& $checks --bounds
+# Optional, with a steady desktop and no other shade active
+& $checks --sample
 # With one running copy, verify shell registration by process ID.
 & $checks --tray (Get-Process Dimmer).Id
 ~~~
@@ -87,9 +90,9 @@ GitHub Actions builds Windows x64 on pushes and pull requests to main. It checks
 | Platform | Status |
 | --- | --- |
 | Windows 11 x64 | Release build, hidden startup, lasting tray registration and the click-through check passed on two Windows 11 machines. Full device acceptance remains open. |
-| Older Windows | Target: test Windows 10 with a plain native flyout when Mica is unavailable. A standalone legacy build for still-older Windows needs its own compiler/runtime and physical acceptance. Not available yet. |
-| macOS | Planned menu-bar app and one passive, click-through layer per display. No package or support claim yet. |
-| Linux | Planned separately for X11 and Wayland. Desktop/compositor support determines whether a passive layer is feasible; a test on one desktop will not count for all. |
+| Older Windows | **Unverified.** Test Windows 10 with a plain native flyout when Mica is unavailable. A standalone legacy build for still-older Windows needs its own compiler/runtime and physical acceptance. Not available yet. |
+| macOS | **Unsupported in this preview and unverified.** Planned menu-bar app and one passive, click-through layer per display. No package or support claim yet. |
+| Linux | **Unsupported in this preview and unverified.** Planned separately for X11 and Wayland. Desktop/compositor support determines whether a passive layer is feasible; a test on one desktop will not count for all. |
 
 The cross-platform goal is the same small tray or menu-bar workflow, not identical rendering code. Each target needs its own build, input-pass-through and multi-display checks.
 

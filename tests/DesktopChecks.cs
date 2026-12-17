@@ -19,6 +19,8 @@ internal static class DesktopChecks
             switch (args)
             {
                 case ["--startup"]: CheckStartup(); break;
+                case ["--bounds"]: OverlayChecks.Run(); break;
+                case ["--sample"]: OverlayChecks.Sample(); break;
                 case ["--input"]: return CheckInput();
                 case ["--tray", var pid] when int.TryParse(pid, out int id):
                     using (var process = Process.GetProcessById(id))
@@ -28,7 +30,7 @@ internal static class DesktopChecks
                         Require(TrayRegistered(id), "Shell did not return a Dimmer notification icon");
                     }
                     break;
-                default: Console.Error.WriteLine("Use --startup, --tray <Dimmer PID> or --input"); return 2;
+                default: Console.Error.WriteLine("Use --startup, --tray <Dimmer PID>, --bounds, --sample or --input"); return 2;
             }
             return 0;
         }

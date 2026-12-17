@@ -17,7 +17,7 @@ Both hosts reported Windows build 26300 and one active display per check. Each R
 | Compiler | Isolated x64 .NET SDK 10.0.405, MSBuild 18.9.25 | Existing x64 SDK 8.0.428, MSBuild 17.11.71 |
 | Hidden startup | PID 9564, exit 0 | PID 41168, exit 0 |
 | Injected recovery | Shell confirmed PID 11644, removed on exit | Shell confirmed PID 38672, removed on exit |
-| Normal launch | PID 23772, session 1, independent checks through 96.7 s | PID 41520, session 1, independent checks through 52.8 s |
+| Normal launch | PID 23772, session 1, independent tray checks through 1,329.5 s | PID 41520, session 1, tray checked through 52.8 s and process still responding after 17 minutes |
 | Shell registration | HRESULT 0, nonempty icon bounds | HRESULT 0, nonempty icon bounds |
 | 2% test layer | Native hit-test, button click and target after clear passed | Native hit-test, button click and target after clear passed |
 | Sample duration | 30.247 s | 30.133 s |
@@ -29,9 +29,29 @@ The test used the production `DimLayer` source and its own button, with automati
 
 Samples measured each idle process after startup, with no requested dimming changes, using process CPU deltas and six memory samples five seconds apart. Zero recorded CPU time means no increment was visible at this resolution. No matched old-app baseline, hardware backlight change, panel luminance, system-wide power, GPU or DWM measurements were taken. No power-saving or percentage-improvement claim follows.
 
+## Surface Book shade check
+
+The test used one 3000 × 2000 display. Windows reported the working area as (0, 84) at 3000 × 1916. At 2% the black layer covered (0, 0) at 3000 × 2000, including the 84-pixel taskbar strip. Its native window was layered, transparent to input, non-activating and marked as a tool window. Windows returned a constant alpha of 5/255. This value describes software opacity. It does not measure physical brightness.
+
+`DesktopChecks --bounds` first verified the full rectangle, then resized only the test layer to half width and height. A local `WM_SETTINGCHANGE` sent to its own production notification sink restored the same window to the full monitor. Clearing the test shade destroyed its native handle. No Windows display settings changed. Actual resolution, rotation, docking and taskbar interaction still need separate tests.
+
+### One bounded overlay sample
+
+`DesktopChecks --sample` ran the production layer in a separate process, PID 1172, on AC power. The replacement tray stayed running. Each phase measured process CPU time from start to finish and sampled memory every five seconds, with layer creation or destruction outside the timed interval. The tester verified the layer at the beginning and end of the active phase and cleared it before exit.
+
+| Test shade | Elapsed time | CPU seconds | Mean working set | Mean private memory | Memory samples |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clear, first | 10.0239 s | 0.093750 | 39.178 MiB | 9.107 MiB | 2 |
+| 2% | 20.0061 s | 0.046875 | 39.940 MiB | 9.137 MiB | 4 |
+| Clear, last | 10.0245 s | 0 recorded | 39.986 MiB | 9.113 MiB | 2 |
+
+These are tester totals, including message-loop and sampling overhead. Startup work, runtime warm-up and the coarse CPU counter matter at this scale. The two clear periods disagree. This run cannot establish the incremental cost of dimming or a percentage improvement.
+
+The original 2.0.1.0 executable still matched SHA-256 `3251630556D4979D5126D4525318C94DA12FEFEC7013D9F118E68AA7E707D504`. The user had closed it. A graceful exit had previously required user intervention, so the test avoided relaunching it and stacking two overlays. A matched old-app comparison needs a separate controlled session with one dimmer at a time, matching display content, brightness, power source and duration. Spicebook stayed on AC, so there is no battery-discharge figure. No luminance or wall-power meter was available.
+
 ## Tooling and rollback
 
-Spicebook has Git and an isolated SDK in `C:\Dev\DimmerDevelopment\sdk` from the [Microsoft Windows binary distribution](https://learn.microsoft.com/en-us/dotnet/core/install/windows#manual-install). The 10.0.405 x64 ZIP matched the [release metadata](https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json) SHA-512 and the host had a valid Windows signature. Run `C:\Dev\DimmerDevelopment\Build-Dimmer.cmd` to rebuild the isolated checkout. Its SDK settings are process-local. The production app remains self-contained. The test runner uses the existing .NET 8 desktop runtime. The [8.0 release feed](https://builds.dotnet.microsoft.com/dotnet/release-metadata/8.0/releases.json) marks this target out of support. Plan a separate runtime upgrade.
+Spicebook has Git and an isolated SDK in `C:\Dev\DimmerDevelopment\sdk` from the [Microsoft Windows binary distribution](https://learn.microsoft.com/en-us/dotnet/core/install/windows#manual-install). The 10.0.405 x64 ZIP matched the [release metadata](https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json) SHA-512 and the host had a valid Windows signature. The local `C:\Dev\DimmerDevelopment\Build-Dimmer.cmd` wrapper completed successfully. Before committing the source, the resulting `Dimmer.dll` matched the live deployment at SHA-256 `28226C3C353D7374F2BCB491499DE99B1E3B31567BB325C3FDD08F190ADAFDCB`. Later builds may report a different source commit. Its SDK settings are process-local. The production app remains self-contained. The test runner uses the existing .NET 8 desktop runtime. The [8.0 release feed](https://builds.dotnet.microsoft.com/dotnet/release-metadata/8.0/releases.json) marks this target out of support. Plan a separate runtime upgrade.
 
 On Spice-PC, invoking the installed SDK triggered maintenance of three existing WebAssembly workload packs, adding 8.0.34 versions of WebAssembly SDK, Mono browser-wasm runtime and AOT cross-compiler. It was interrupted before the next pack completed. No uninstall was attempted. Subsequent builds invoked SDK MSBuild directly with workload resolution disabled and the shared build lease held.
 
