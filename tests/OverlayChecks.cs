@@ -9,7 +9,7 @@ namespace Canopy.Dimmer;
 
 // Observe this test thread's own production DimLayer windows only. No resolution,
 // hardware brightness, taskbar setting or third-party window is changed.
-internal static class OverlayChecks
+internal static partial class OverlayChecks
 {
     private const int Passive = 0x00080000 | 0x20 | 0x08000000 | 0x80;
     private static void Require(bool pass, string message)
