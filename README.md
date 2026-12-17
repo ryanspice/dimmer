@@ -1,27 +1,77 @@
-# Dimmer · Surface Book prototype
+# Dimmer
 
-Independent, tray-only Windows 11 dimming candidate. The one controls window adapts the tray, Mica and DPI-aware anchoring pattern from PocketMic 8512ef6; no PocketMic receiver or original Dimmer binary is shipped. The overlay uses full monitor bounds, not the working area, and changes only for a user setting or a display/session event. No timers, GPU capture, startup registration, persistence or automatic launch. Dimming defaults to off; the tray always offers Clear and Exit.
+Dim the whole Windows display from the system tray, including below the monitor's lowest brightness setting. The tray opens one small Mica flyout. The dimming layer is separate from the controls: it is designed to sit above the desktop without taking focus or intercepting clicks.
 
-## Acceptance on Spicebook
+**Status:** Source preview for Windows 11 x64. There is no signed installer or packaged release yet. A Windows build and a hidden startup test have passed. Full taskbar, touch, docking, and performance checks on a Surface Book are still open.
 
-- At nonzero dimming, test Start, pinned app, clock, tray, desktop context menu and dragging between apps; the overlays must never activate or intercept mouse or touch. Open the Mica panel above the overlay; dismiss it back to the tray without clearing dimming.
-- Exercise taskbar auto-hide and Explorer restart; Windows may promote shell surfaces, so do not claim taskbar coverage until these cases pass.
-- Rotate the internal panel, change resolution and DPI, attach/remove a monitor with a non-primary origin, sleep/lock/resume. Verify each existing screen has exactly one overlay, removed outputs disappear, and controls stay on screen.
-- At the same brightness/dimming and display topology, compare stock and candidate over three matched idle and interaction captures. Measure per-process and DWM CPU/GPU, wakeups, and memory. Target at least 90% less measurable idle CPU cost; if stock is already below measurement resolution, report absolute values instead of a percentage.
-- This version uses software attenuation for the requested below-minimum dimming. Internal panel brightness and external DDC/CI are separate follow-up backends, not prerequisites for taskbar dimming.
+## Why I built it
 
-## Build and run on Windows 11
+My Surface Book still felt too bright at the bottom of its brightness range. The dimmer I had been using helped, but I wanted better coverage around the taskbar and less fuss when Windows resized or rearranged the displays. The replacement should just dim the screen: Start, the tray and the apps underneath should still receive every click. The only visible app window should be the controls I asked to open.
 
-Install the x64 .NET 8 SDK and Git. From PowerShell:
+The other goal is idle cost. A static shade doesn't need to capture the desktop or redraw on a timer. This project uses small, event-driven layers so there is something concrete to compare against the old setup. A 90% reduction in measurable idle CPU cost is a target, **not a benchmark result**.
+
+## What it does
+
+| Feature | Current behavior |
+| --- | --- |
+| Tray controls | Left-click to toggle the flyout. The slider runs from 0% to 75% software dimming. |
+| Clear and Exit | **Clear dimming** restores the undimmed display and keeps the app running. **Exit** also removes the tray app. |
+| Display coverage | One click-through layer per active monitor. It uses full monitor bounds, not only the work area. |
+| Display changes | Reconciles layers on display changes and resume. It clears them on session lock and reapplies the current level on unlock. |
+| App switching | The passive layers are not normal task-switcher windows. Opening the flyout is the only interaction that deliberately brings controls forward. |
+| Local operation | No login, telemetry, network connection, startup entry or saved brightness profile. Relaunching starts with dimming off. |
+
+## Build and run
+
+Install Git and the **x64 .NET 8 SDK** on Windows 11. The first build restores the pinned Windows App SDK packages. You don't need administrator access to run Dimmer.
+
+Run this once in PowerShell:
 
 ~~~powershell
+New-Item -ItemType Directory -Force C:\Dev | Out-Null
 git clone https://github.com/ryanspice/dimmer.git C:\Dev\dimmer
 Set-Location C:\Dev\dimmer
 dotnet build .\Dimmer.csproj
+~~~
+
+If you've already cloned it, use `git pull --ff-only` from the existing checkout instead. The WinUI build output is a directory; keep its supporting files together with the executable.
+
+### Check startup before dimming
+
+~~~powershell
 $exe = '.\bin\Debug\net8.0-windows10.0.19041.0\win-x64\Dimmer.exe'
 $smoke = Start-Process -FilePath $exe -ArgumentList '--verify-hidden' -PassThru -Wait -WindowStyle Hidden
-if ($smoke.ExitCode -ne 0) { throw "Hidden startup test failed: $($smoke.ExitCode)" }
+if ($smoke.ExitCode -ne 0) { throw "Hidden startup failed: $($smoke.ExitCode)" }
+~~~
+
+Exit any running copy of **this** app before the smoke test. The test boots WinUI, creates the flyout without showing it, probes a hidden layered window, and exits. It does not open the tray or change the display.
+
+### Use the app
+
+~~~powershell
 Start-Process -FilePath $exe -WindowStyle Hidden
 ~~~
 
-The hidden self-test opens no visible window and never applies dimming. To try the app, open the tray icon (possibly under the overflow arrow) and move the dimming slider. **Clear dimming** and **Exit** are available from the tray menu. This prototype does not register itself for startup or replace any existing dimmer.
+1. Find **Dimmer** in the notification area. Check the tray overflow arrow if the icon is hidden.
+2. Open the flyout and try a low setting, such as 15%. Close the flyout, then try Start, the clock and a pinned app. They should remain clickable.
+3. If you already use another dimming app, exit it manually before comparing the two. This project does not stop or uninstall any other dimmer. If layers appear to stack, clear Dimmer first.
+4. To undo the effect, right-click the tray icon and use **Clear dimming**. Use **Exit** to stop completely.
+
+## How it works
+
+- [App.xaml.cs](App.xaml.cs) owns the tray lifecycle and WinUI 3 Mica flyout. Its placement follows the taskbar's monitor and DPI.
+- [DimLayer.cs](DimLayer.cs) uses native [Windows layered windows](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features) with alpha, click-through and no-activation styles. It does not read the screen, apply a filter to captured pixels or poll the display.
+- [ShellBroadcasts.cs](ShellBroadcasts.cs) listens for system setting changes and Explorer's taskbar recreation. A hidden notification window has no controls.
+- [Dimmer.csproj](Dimmer.csproj) specifies the x64 Windows build and pinned UI SDK dependencies.
+
+## Limitations and verification
+
+This is a software shade, not a backlight controller. It does not change the hardware brightness setting or claim panel power savings. Hardware controls, per-monitor presets, gamma and HDR tuning are outside this preview. A fullscreen application, system security surface or shell change can affect overlay order; test the apps and display modes you use.
+
+For a real comparison on a Surface Book:
+
+- Try Start, pinned apps, Explorer, touch, the notification area and taskbar auto-hide. Restart Explorer while dimming is active and check that the tray and correct layering return.
+- Rotate, change DPI or resolution, dock an external display, and lock/resume. Check that the shade covers each active monitor without gaps or stale layers.
+- Compare the old and new dimmers separately at the same apparent brightness, topology and power mode. Capture several matched idle and interaction runs, including both process and DWM CPU/GPU cost, wakeups and memory. If the old dimmer is already below measurement resolution, publish absolute numbers rather than a percentage.
+
+For bug reports, include the Windows build, display count, DPI, whether the taskbar auto-hides, and steps to reproduce. Don't include screenshots with private contents. If dimming is stuck, clear or exit from the tray before collecting anything.
