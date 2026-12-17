@@ -5,7 +5,7 @@
 
 Dim the whole Windows display from the system tray, including below the monitor's lowest brightness setting. The tray opens one small Mica flyout. The dimming layer is separate from the controls: it is designed to sit above the desktop without taking focus or intercepting clicks.
 
-**Status:** Windows x64 source preview **0.1.0**, developed and tested on Windows 11. There is no signed installer or packaged release yet. A Windows build and a hidden startup test have passed. Full taskbar, touch, docking, and performance checks on a Surface Book are still open.
+**Status:** Windows x64 source preview **0.1.0**, developed and tested on Windows 11. There is no signed installer or packaged release yet. On the Surface Book and desktop PC, Windows confirmed tray registration and a test button received a click through a temporary shade. See [startup checks and measurements](docs/Windows-verification.md). Full taskbar, touch, docking and matched old-app comparisons remain open.
 
 ## Why I built it
 
@@ -26,7 +26,7 @@ The other goal is idle cost. A static shade doesn't need to capture the desktop 
 
 ## Build and run
 
-Install Git and the **x64 .NET 8 SDK** on Windows 11. The first build restores the pinned Windows App SDK packages. You don't need administrator access to run Dimmer.
+Install Git and an **x64 .NET SDK** on Windows 11. SDK 10.0.405 and 8.0.428 built this target. Use a supported SDK for new development. The app still targets .NET 8, which needs a separate runtime upgrade. The first build restores the pinned Windows App SDK packages. You don't need administrator access to run Dimmer.
 
 Run this once in PowerShell:
 
@@ -47,7 +47,20 @@ $smoke = Start-Process -FilePath $exe -ArgumentList '--verify-hidden' -PassThru 
 if ($smoke.ExitCode -ne 0) { throw "Hidden startup failed: $($smoke.ExitCode)" }
 ~~~
 
-Exit any running copy of **this** app before the smoke test. The test boots WinUI, creates the flyout without showing it, probes a hidden layered window, and exits. It does not open the tray or change the display.
+Exit any running copy of **this** app before the smoke test. The test boots WinUI, creates the flyout without showing it, probes a hidden layered window, and exits. It does not open the tray or change the display. Exit 3 means another copy owns the session. Exit 4 means WinUI activation failed. On normal launch only, a missing WinUI factory (0x80040111 before initialization) opens the basic Windows Forms tray controls instead.
+
+### Desktop checks
+
+Run the checks below in an unlocked Windows session with the .NET 8 desktop runtime. The startup check briefly registers a test icon and injects the early activation failure. The input check uses a temporary 2% shade. Click the test button once. It clears on click or after 45 seconds.
+
+~~~powershell
+dotnet build .\tests\DesktopChecks.csproj -c Release
+$checks = '.\tests\bin\Release\net8.0-windows\DesktopChecks.exe'
+& $checks --startup
+& $checks --input
+# With one running copy, verify shell registration by process ID.
+& $checks --tray (Get-Process Dimmer).Id
+~~~
 
 ### Use the app
 
@@ -73,7 +86,7 @@ GitHub Actions builds Windows x64 on pushes and pull requests to main. It checks
 
 | Platform | Status |
 | --- | --- |
-| Windows 11 x64 | Current source build. Build and hidden startup verified; Surface Book acceptance remains open. |
+| Windows 11 x64 | Release build, hidden startup, lasting tray registration and the click-through check passed on two Windows 11 machines. Full device acceptance remains open. |
 | Older Windows | Target: test Windows 10 with a plain native flyout when Mica is unavailable. A standalone legacy build for still-older Windows needs its own compiler/runtime and physical acceptance. Not available yet. |
 | macOS | Planned menu-bar app and one passive, click-through layer per display. No package or support claim yet. |
 | Linux | Planned separately for X11 and Wayland. Desktop/compositor support determines whether a passive layer is feasible; a test on one desktop will not count for all. |
@@ -82,7 +95,7 @@ The cross-platform goal is the same small tray or menu-bar workflow, not identic
 
 ## Limitations and verification
 
-This is a software shade, not a backlight controller. It does not change the hardware brightness setting or claim panel power savings. Hardware controls, per-monitor presets, gamma and HDR tuning are outside this preview. A fullscreen application, system security surface or shell change can affect overlay order; test the apps and display modes you use.
+This is a software shade, not a backlight controller. It does not change the hardware brightness setting or claim panel power savings. The [display controls plan](docs/Display-controls.md) covers hardware controls, per-monitor presets, sensors, schedules and HDR separately from this preview. A fullscreen application, system security surface or shell change can affect overlay order; test the apps and display modes you use.
 
 For a real comparison on a Surface Book:
 
