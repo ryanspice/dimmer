@@ -1,0 +1,42 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Verify source version
+        shell: pwsh
+        run: |
+          $project = [xml](Get-Content Dimmer.csproj -Raw)
+          $manifest = [xml](Get-Content app.manifest -Raw)
+          $version = [string]$project.Project.PropertyGroup.Version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a three-part source version' }
+          if ($manifest.assembly.assemblyIdentity.version -ne "$version.0") { throw 'Version drift in app.manifest' }
+          $readme = Get-Content README.md -Raw
+          if (!$readme.Contains("source preview **$version**")) { throw 'Version drift in README' }
+          Add-Content $env:GITHUB_STEP_SUMMARY "Dimmer version: $version (Windows x64 build)"
+      - name: Build
+        run: dotnet build Dimmer.csproj -c Release --verbosity minimal
+      - name: Verify Windows output
+        shell: pwsh
+        run: |
+          $file = 'bin/Release/net8.0-windows10.0.19041.0/win-x64/Dimmer.exe'
+          if (!(Test-Path -LiteralPath $file)) { throw 'Windows build output missing' }
+          Get-Item -LiteralPath $file | Select-Object Name, Length

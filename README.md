@@ -1,12 +1,15 @@
 # Dimmer
 
+[![Windows build](https://github.com/ryanspice/dimmer/actions/workflows/build.yml/badge.svg)](https://github.com/ryanspice/dimmer/actions/workflows/build.yml)
+[![Source version](https://img.shields.io/badge/source%20version-0.1.0-blue)](#build-and-run)
+
 Dim the whole Windows display from the system tray, including below the monitor's lowest brightness setting. The tray opens one small Mica flyout. The dimming layer is separate from the controls: it is designed to sit above the desktop without taking focus or intercepting clicks.
 
-**Status:** Source preview for Windows 11 x64. There is no signed installer or packaged release yet. A Windows build and a hidden startup test have passed. Full taskbar, touch, docking, and performance checks on a Surface Book are still open.
+**Status:** Windows x64 source preview **0.1.0**, developed and tested on Windows 11. There is no signed installer or packaged release yet. A Windows build and a hidden startup test have passed. Full taskbar, touch, docking, and performance checks on a Surface Book are still open.
 
 ## Why I built it
 
-My Surface Book still felt too bright at the bottom of its brightness range. The dimmer I had been using helped, but I wanted better coverage around the taskbar and less fuss when Windows resized or rearranged the displays. The replacement should just dim the screen: Start, the tray and the apps underneath should still receive every click. The only visible app window should be the controls I asked to open.
+I bought a Surface Book with a broken backlight and have relied on dimming tools ever since. The tools helped me keep using the machine, but they never worked quite the way I wanted: the taskbar could sit outside the dim layer and display changes could leave things out of sync. Dimmer is a software workaround, not a repair for a failed backlight. The replacement should just dim the screen: Start, the tray and the apps underneath should still receive every click. The only visible app window should be the controls I asked to open.
 
 The other goal is idle cost. A static shade doesn't need to capture the desktop or redraw on a timer. This project uses small, event-driven layers so there is something concrete to compare against the old setup. A 90% reduction in measurable idle CPU cost is a target, **not a benchmark result**.
 
@@ -63,6 +66,19 @@ Start-Process -FilePath $exe -WindowStyle Hidden
 - [DimLayer.cs](DimLayer.cs) uses native [Windows layered windows](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features) with alpha, click-through and no-activation styles. It does not read the screen, apply a filter to captured pixels or poll the display.
 - [ShellBroadcasts.cs](ShellBroadcasts.cs) listens for system setting changes and Explorer's taskbar recreation. A hidden notification window has no controls.
 - [Dimmer.csproj](Dimmer.csproj) specifies the x64 Windows build and pinned UI SDK dependencies.
+
+## Automated builds and platform targets
+
+GitHub Actions builds Windows x64 on pushes and pull requests to main. It checks that the project, manifest and README agree on the version and verifies that the executable was produced. The badge reports the actual workflow result. CI does not publish binaries or exercise clicks, displays or the system tray.
+
+| Platform | Status |
+| --- | --- |
+| Windows 11 x64 | Current source build. Build and hidden startup verified; Surface Book acceptance remains open. |
+| Older Windows | Target: test Windows 10 with a plain native flyout when Mica is unavailable. A standalone legacy build for still-older Windows needs its own compiler/runtime and physical acceptance. Not available yet. |
+| macOS | Planned menu-bar app and one passive, click-through layer per display. No package or support claim yet. |
+| Linux | Planned separately for X11 and Wayland. Desktop/compositor support determines whether a passive layer is feasible; a test on one desktop will not count for all. |
+
+The cross-platform goal is the same small tray or menu-bar workflow, not identical rendering code. Each target needs its own build, input-pass-through and multi-display checks.
 
 ## Limitations and verification
 
