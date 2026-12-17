@@ -70,7 +70,7 @@ public partial class App : Application
             }
             return;
         }
-        tray = new Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "Canopy Dimmer", Visible = true };
+        tray = new Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "Dimmer", Visible = true };
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Open Dimmer", null, (_, _) => queue.TryEnqueue(Toggle));
         menu.Items.Add("Clear dimming", null, (_, _) => queue.TryEnqueue(Reset));
@@ -99,7 +99,7 @@ public partial class App : Application
 
     private Window CreatePanel()
     {
-        var window = new Window { Title = "Canopy Dimmer", SystemBackdrop = new MicaBackdrop() };
+        var window = new Window { Title = "Dimmer", SystemBackdrop = new MicaBackdrop() };
         var presenter = OverlappedPresenter.Create();
         presenter.SetBorderAndTitleBar(true, false);
         presenter.IsResizable = presenter.IsMaximizable = presenter.IsMinimizable = false;

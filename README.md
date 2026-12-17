@@ -1,4 +1,4 @@
-# Canopy Dimmer · Surface Book prototype
+# Dimmer · Surface Book prototype
 
 Independent, tray-only Windows 11 dimming candidate. The one controls window adapts the tray, Mica and DPI-aware anchoring pattern from PocketMic 8512ef6; no PocketMic receiver or original Dimmer binary is shipped. The overlay uses full monitor bounds, not the working area, and changes only for a user setting or a display/session event. No timers, GPU capture, startup registration, persistence or automatic launch. Dimming defaults to off; the tray always offers Clear and Exit.
 
@@ -15,8 +15,8 @@ Independent, tray-only Windows 11 dimming candidate. The one controls window ada
 Install the x64 .NET 8 SDK and Git. From PowerShell:
 
 ~~~powershell
-git clone https://github.com/ryanspice/canopy-dimmer.git C:\Dev\canopy-dimmer
-Set-Location C:\Dev\canopy-dimmer
+git clone https://github.com/ryanspice/dimmer.git C:\Dev\dimmer
+Set-Location C:\Dev\dimmer
 dotnet build .\Dimmer.csproj
 $exe = '.\bin\Debug\net8.0-windows10.0.19041.0\win-x64\Dimmer.exe'
 $smoke = Start-Process -FilePath $exe -ArgumentList '--verify-hidden' -PassThru -Wait -WindowStyle Hidden
