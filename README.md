@@ -1,9 +1,13 @@
-# Dimmer
+# Dimmer Native 1.0.0 for Windows
 
-[Dimmer Native preview](native/README.md) is the standalone C++ tray app with hardware brightness, software dimming and automation. The instructions below cover the original WinUI build.
+[Desktop builds for Windows, macOS and Linux](native/desktop/README.md) cover platform support and checks.
+
+[Dimmer Native 1.0.0](native/README.md) is the standalone C++ tray app with hardware brightness, software dimming and automation. Build with **./native/build.ps1**. The macOS and Linux ports are previews.
+
+## Original WinUI project
 
 [![Windows build](https://github.com/ryanspice/dimmer/actions/workflows/build.yml/badge.svg)](https://github.com/ryanspice/dimmer/actions/workflows/build.yml)
-[![Source version](https://img.shields.io/badge/source%20version-0.1.0-blue)](#build-and-run)
+[![Source version](https://img.shields.io/badge/WinUI%20version-0.1.0-blue)](#build-and-run)
 
 Dim the whole Windows display from the system tray, including below the monitor's lowest brightness setting. The tray opens one small Mica flyout. The dimming layer is separate from the controls: it is designed to sit above the desktop without taking focus or intercepting clicks.
 

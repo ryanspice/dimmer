@@ -27,6 +27,6 @@ foreach ($case in $cases) {
 }
 $results = Get-Content (Join-Path $dir 'Dimmer-check.txt')
 if ($results -match '^FAIL') { throw "Failed check in $dir" }
-Get-FileHash $exe,(Join-Path $PSScriptRoot '*.hpp'),(Join-Path $PSScriptRoot 'main.cpp') | Export-Csv (Join-Path $dir 'hashes.csv') -NoTypeInformation
+Get-FileHash $exe,(Join-Path $PSScriptRoot '*.hpp'),(Join-Path $PSScriptRoot 'main.cpp'),(Join-Path $PSScriptRoot 'version.h'),(Join-Path $PSScriptRoot 'native.rc') | Export-Csv (Join-Path $dir 'hashes.csv') -NoTypeInformation
 $results
 $dir.FullName

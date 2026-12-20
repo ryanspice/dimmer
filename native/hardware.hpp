@@ -20,7 +20,7 @@ using Microsoft::WRL::ComPtr;
 using std::vector;
 using std::wstring;
 constexpr UINT hardwareDone = WM_APP + 3;
-enum Channel { Light, Contrast, Sdr, Raw };
+enum Channel { Light, Contrast, Sdr, Raw, SetHdr };
 struct Range {
     DWORD low{}, high{};
     int value = -1;
@@ -33,7 +33,7 @@ struct Range {
     }
     DWORD raw(int n) const { return low + (1ULL * (high - low) * std::clamp(n, 0, 100) + 50) / 100; }
 };
-enum class Hdr { Unknown, Unsupported, Off, Active, Mirrored };
+enum class Hdr { Unknown, Unsupported, Off, Active, Mirrored, LegacyColor };
 struct Display {
     HMONITOR monitor{};
     RECT bounds{}, work{};
@@ -43,6 +43,8 @@ struct Display {
     Hdr hdr = Hdr::Unknown;
     unsigned order{};
     int feature{}, featureMax = 100;
+    int windowsLevel = -1, dimOffset = 0;
+    bool follow = false;
     int floor = 0, ceiling = 100, midpoint = 50;
 };
 
@@ -116,11 +118,12 @@ struct Wmi {
             VARIANT id{}, level{};
             if (SUCCEEDED(row->Get(L"InstanceName", 0, &id, nullptr, nullptr)) && id.vt == VT_BSTR &&
                 SUCCEEDED(row->Get(L"CurrentBrightness", 0, &level, nullptr, nullptr)) &&
-                level.vt == VT_UI1) {
+                level.vt == VT_UI1 && level.bVal <= 100) {
                 for (auto &d : list) {
                     auto prefix = d.key + L"_";
                     if (d.clone || _wcsnicmp(id.bstrVal, prefix.c_str(), prefix.size()))
                         continue;
+                    d.windowsLevel = level.bVal;
                     d.instance = id.bstrVal;
                     d.range[Light] = {0, 100, level.bVal};
                     d.name = L"Built-in display";
@@ -196,9 +199,12 @@ struct Physical {
         return r;
     }
 };
-// Read the active target each time. Never test HDR support by writing a level.
+inline bool canToggle(const Display &d) {
+    return d.identified && !d.clone && (d.hdr == Hdr::Off || d.hdr == Hdr::Active);
+}
+// Resolve the active path again before each operation. Probes never write.
 inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigned> *active = nullptr,
-                    unsigned generation = 0) {
+                    unsigned generation = 0, int hdrTarget = -1) {
     display.hdr = display.clone ? Hdr::Mirrored : Hdr::Unknown;
     if (display.clone)
         return -1;
@@ -246,9 +252,37 @@ inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigne
             UINT32 flags, encoding, bits, active;
         } mode{};
         mode.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(15), sizeof mode, dst.adapterId, dst.id};
-        if (DisplayConfigGetDeviceInfo(&mode.header))
+        LONG status = DisplayConfigGetDeviceInfo(&mode.header);
+        if (status != ERROR_SUCCESS) {
+            // Earlier Windows builds cannot distinguish wide gamut from HDR.
+            if (status == ERROR_INVALID_PARAMETER || status == ERROR_NOT_SUPPORTED ||
+                status == ERROR_CALL_NOT_IMPLEMENTED) {
+                DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO legacy{};
+                legacy.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof legacy,
+                                 dst.adapterId, dst.id};
+                if (DisplayConfigGetDeviceInfo(&legacy.header) == ERROR_SUCCESS)
+                    display.hdr = legacy.advancedColorSupported ? Hdr::LegacyColor : Hdr::Unsupported;
+            }
             return -1;
+        }
         display.hdr = mode.active == 2 ? Hdr::Active : (mode.flags & 16) ? Hdr::Off : Hdr::Unsupported;
+        if (hdrTarget >= 0) {
+            if (!canToggle(display) || hdrTarget > 1 || (mode.flags & 8))
+                return -1;
+            if ((display.hdr == Hdr::Active) == bool(hdrTarget))
+                return hdrTarget;
+            // DISPLAYCONFIG_SET_HDR_STATE layout for older MinGW headers.
+            struct HdrState {
+                DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+                UINT32 enableHdr;
+            } change{};
+            change.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(16), sizeof change,
+                             dst.adapterId, dst.id};
+            change.enableHdr = UINT32(hdrTarget);
+            if ((active && active->load() != generation) || DisplayConfigSetDeviceInfo(&change.header))
+                return -1;
+            return hdrTarget; // Accepted. The subsequent inventory supplies the actual state.
+        }
         if (display.hdr != Hdr::Active)
             return -1;
         DISPLAYCONFIG_SDR_WHITE_LEVEL read{};
@@ -299,7 +333,7 @@ struct Job {
     Range cached{};
     wstring instance;
     unsigned ticket{};
-    bool probe{};
+    bool probe{}, sample{};
 };
 inline int change(Wmi &wmi, const Job &job, const std::atomic<unsigned> *active = nullptr) {
     auto cancelled = [&] { return active && active->load() != job.generation; };
@@ -311,6 +345,8 @@ inline int change(Wmi &wmi, const Job &job, const std::atomic<unsigned> *active 
         if (d.key == job.key && d.identified && !d.clone) {
             if (cancelled())
                 return -1;
+            if (job.channel == SetHdr)
+                return sdrLevel(d, -1, active, job.generation, job.target);
             if (job.channel == Sdr)
                 return sdrLevel(d, job.target, active, job.generation);
             if (!job.instance.empty()) {
@@ -351,6 +387,7 @@ class Worker {
     std::atomic<unsigned> active{};
     std::mutex mutex;
     std::condition_variable ready;
+    std::atomic<bool> lostWake{};
     bool stopping = false;
     std::thread thread;
 
@@ -368,7 +405,9 @@ class Worker {
                     Job job = std::move(jobs.front());
                     jobs.pop_front();
                     lock.unlock();
-                    if (job.probe) {
+                    if (job.sample) {
+                        wmi.read(job.result);
+                    } else if (job.probe) {
                         job.result = displays();
                         for (auto &d : job.result)
                             d.range[Sdr].value = sdrLevel(d);
@@ -378,21 +417,24 @@ class Worker {
                         job.actual = change(wmi, job, &active);
                     lock.lock();
                     if (!stopping && job.generation == active) {
-                        auto submitted = job.generation;
                         finished.push_back(std::move(job));
                         lock.unlock();
-                        // Keep ownership until the UI drains the queue, even under message pressure.
-                        while (active == submitted && !PostMessage(hwnd, hardwareDone, 0, 0)) {
-                            if (GetLastError() != ERROR_NOT_ENOUGH_QUOTA)
-                                break;
-                            Sleep(10);
-                        }
+                        // The UI also drains on its existing periodic timers. Never hold up
+                        // the worker retrying a full window queue.
+                        if (!PostMessage(hwnd, hardwareDone, 0, 0))
+                            lostWake = true;
                     }
                 }
             }
             if (SUCCEEDED(hr))
                 CoUninitialize();
         });
+    }
+    bool needsDrain() { return lostWake.exchange(false); }
+    static bool supersedes(const Job &job, const Job &j) {
+        return j.generation != job.generation ||
+               (!j.ticket && j.sample == job.sample && j.probe == job.probe && j.key == job.key &&
+                j.channel == job.channel && j.code == job.code);
     }
     std::deque<Job> take() {
         std::lock_guard lock(mutex);
@@ -409,10 +451,7 @@ class Worker {
     void submit(Job job) {
         std::lock_guard lock(mutex);
         active = job.generation;
-        std::erase_if(jobs, [&](auto &j) {
-            return j.generation != job.generation ||
-                   (!j.ticket && j.key == job.key && j.channel == job.channel && j.code == job.code);
-        });
+        std::erase_if(jobs, [&](const Job &j) { return supersedes(job, j); });
         jobs.push_back(std::move(job));
         ready.notify_one();
     }

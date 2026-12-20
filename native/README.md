@@ -1,6 +1,30 @@
-# Dimmer Native
+# Dimmer Native 1.0.0 for Windows
 
 A standalone x64 Windows tray utility. The native build runs independently of the existing WinUI project. Use one dimming app at a time to avoid stacking shades. Exit other brightness schedulers before testing this one's schedule.
+
+## About Dimmer Native
+
+Choose **About Dimmer Native** in the tray menu for credits. [Dimmer by Nelson Pires](https://www.nelsonpires.com/software/dimmer) inspired the per-screen shade. [Twinkle Tray by Alexander Frangos](https://twinkletray.com/) inspired the tray-based hardware brightness controls.
+
+## Popup appearance
+
+Open **… → Appearance** for Slim mode, a monochrome tray icon that follows the Windows taskbar theme, and separate visibility switches for the popup icon, title, HDR/SDR badge, display selector, sliders, presets, status, link and clear controls. The SDR brightness slider only appears when Windows supplies that control. Slim and normal mode remember their own layouts. Turn off **Slider titles** for shorter rows with a percentage beside each slider. The popup title has a separate switch. **Backdrop → Auto (system)** is the default for new and reset settings. It requests Windows’ flyout material when effects are available and uses solid during battery saver. Existing Windows flyout, Mica and solid choices are preserved. Windows theme follows the taskbar theme. The popup uses a solid fallback when system transparency is disabled, in high contrast, in remote sessions or when DWM declines the material. Opening motion respects Windows client-area animation settings. Hide **Three-dot menu** to remove the dots. Right-click the popup or tray icon to reach **Appearance → Reset appearance**. If all controls are hidden, the menu button remains available. The popup matches the active shade and tint on its own monitor. Errors and numeric entry prompts can temporarily show the status line.
+
+## Follow Windows brightness
+
+For a built-in panel stuck at full backlight, select the panel and open **… → Extra dim follows Windows brightness**. This optional mode samples the active Windows WMI brightness reading every 1.5 seconds on the worker thread. It applies 100 minus the reported percentage, capped at 75% Extra dim. For example, 38% brightness gives 62% Extra dim. The reading reflects changes exposed by the driver, including automatic adjustments when reported. It does not measure actual panel luminance. If the backlight still works, the additional shade may be too dark.
+
+While following Windows, toggle **… → Edit dim offset**. Use − to brighten and + to darken in one-point steps. Click the center to reset. Hide the editor with the same menu command. Dimmer saves the signed correction per display and limits the resulting shade to 0–75%. For example, 36% Windows brightness with a −10 offset gives 54% Extra dim.
+
+**Include taskbar** also tracks classic and XAML tray overflow windows, Notifications, Quick Settings, Widgets, Start and Search. Dimmer checks after shell show, uncloak and foreground events and again at 380 and 900 ms. Checks deferred during a Dimmer menu resume when it closes. Recovery raises only Dimmer’s own click-through layers. Windows may reserve higher stacking levels for shell surfaces.
+
+Turning the option off restores the manual shade. Adjusting Extra dim manually or using Clear exits follow mode. Pause suspends it. Follow takes precedence over preset shade values, and idle dimming can darken the screen further. A missed sample keeps the last reading. If a rescan finds no matching WMI panel, the manual shade applies. The mode itself never writes hardware brightness.
+
+## Dimming Windows system popups
+
+In the tray menu, enable **Include taskbar**, then **Dim system popups (single SDR display)**. This optional mode uses the [Windows full-screen color effect](https://learn.microsoft.com/en-us/windows/win32/api/magnification/nf-magnification-magsetfullscreencoloreffect) so Quick Settings and Notifications can follow Extra dim even when Windows places them above normal overlays. It changes desktop RGB output and leaves hardware brightness and zoom alone. Avoid this mode if you use another desktop color filter.
+
+The effect applies across the desktop, so Dimmer uses the regular click-through shade for multiple displays, cloned screens, HDR, unknown display modes, active zoom or an existing nonidentity full-screen color effect. Pause, Clear, session lock and normal exit release the effect if it still matches Dimmer’s last write. Uncheck **Dim system popups** to return to the regular shade. Screen captures may differ from physical output.
 
 ## Build and launch
 
@@ -15,7 +39,7 @@ Copy the resulting executable by itself. No installer or admin privileges are re
 
 ## Controls
 
-- Left-click the sun to open or dismiss the panel. Choose the display by name or number. Right-click the icon or open the three dots for options. Escape dismisses the panel. Click a percentage or tab to a slider, type a value and press Enter. Tab moves between controls, arrows adjust sliders and Enter activates buttons.
+- Left-click the sun to open or dismiss the panel. Choose the display by name or number. Right-click the icon or open the three dots for options. Escape or clicking outside the panel, including on the taskbar, dismisses it. Click a percentage or tab to a slider, type a value and press Enter. Tab moves between controls, arrows adjust sliders and Enter activates buttons.
 - Brightness adjusts an internal backlight through WMI or a supported external display through DDC/CI. Extra dim adds a black layer from 0 to 75%. Displays without a hardware control still support dimming. Duplicated outputs with ambiguous hardware mapping are skipped.
 - Link displays sends the same levels to all available screens. Use **Display limits** to set a minimum and maximum from the selected display's current brightness. Limits apply to presets and commands too. DDC contrast steps target the selected screen only.
 - Scroll over the tray icon for brightness or hold Shift to adjust dimming. Middle-click pauses or resumes the shade. In the panel scroll over Extra dim to adjust the shade.
@@ -24,11 +48,11 @@ Copy the resulting executable by itself. No installer or admin privileges are re
 - **Include taskbar** uses full monitor bounds. Turning it off uses the Windows work area. A shell event triggers an order check and raises displaced layers without activating them. Exclusive fullscreen, secure desktop and shell extensions can change coverage.
 
 - The tray menu offers warm tint, Windows/light/dark themes, per-display DDC volume and power, and SDR content brightness steps on supported HDR displays. DDC volume assumes a 0–100 scale. Power-off may require the physical power button to wake. Windows display sleep is separate.
-- HDR reads require active HDR and advanced color info v2. The experimental SDR write uses an undocumented Windows packet, as in [Twinkle Tray’s HDR adapter](https://github.com/xanderfrangos/twinkle-tray/blob/v1.17.2/src/modules/windows-hdr/windows-hdr.cc). No HDR mode changes are requested.
+- HDR reads require active HDR and advanced color info v2. The experimental SDR write uses an undocumented Windows packet, as in [Twinkle Tray’s HDR adapter](https://github.com/xanderfrangos/twinkle-tray/blob/v1.17.2/src/modules/windows-hdr/windows-hdr.cc). The HDR switch requests a mode change only on supported modern paths. Older Windows drivers with only legacy advanced color information show a read-only status. Windows menus follow the popup theme and defer to system drawing in high contrast.
 
 ## HDR and reconnects
 
-The badge reports Windows HDR state on the selected output. **Brightness** adjusts the hardware backlight. **SDR brightness** sets the white level Windows uses for standard content while HDR is on. The nits shown are the [Windows reference white level](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level), not a measurement of the panel. **Extra dim** adds a software shade. The controls do not toggle Windows HDR. Use the display settings shortcut to change HDR mode.
+The badge reports Windows HDR state on the selected output. **Brightness** adjusts the hardware backlight. **SDR brightness** sets the white level Windows uses for standard content while HDR is on. The nits shown are the [Windows reference white level](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level), not a measurement of the panel. **Extra dim** adds a software shade. Click the HDR switch at the top or focus it with Tab and press Space. This changes Windows HDR only on the selected display, even when linked. The screen may briefly blank. Dimmer rechecks Windows before showing the new state. SDR-only, mirrored and unidentified outputs have no switch.
 
 Opening the panel, Windows settings changes and a 15-second timer check active paths and HDR without DDC writes. The app rescans after device changes, unlock and resume. Failed queries and missing displays trigger retries at 1, 3, 10, 30 and then 60 seconds. Newly connected displays with no initial hardware reading get three early retries. The app checks active monitor identities before writes and skips ambiguous mirrors. A disconnected display can acquire a new ID on a different port.
 

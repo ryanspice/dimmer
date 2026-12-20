@@ -1,6 +1,8 @@
 #include "commands.hpp"
 #include "panel.hpp"
 #include "shade.hpp"
+#include "desktop_effect.hpp"
+#include "desktop_effect_test.hpp"
 #include <dwmapi.h>
 #include <dbt.h>
 #include <fstream>
@@ -13,24 +15,64 @@
 #include <shellscalingapi.h>
 #include <shlobj.h>
 #include <wtsapi32.h>
+#include "menu.hpp"
 
 namespace {
-constexpr UINT trayEvent = WM_APP + 1, repair = WM_APP + 2;
+constexpr UINT trayEvent = WM_APP + 1;
 constexpr wchar_t className[] = L"Canopy.Dimmer.Native";
 HWND window{};
 UINT restartMsg{};
 NOTIFYICONDATA tray{sizeof(tray)};
 Worker worker;
 Shades shades;
+DesktopEffect desktopEffect;
+bool selfTest = false;
 vector<Display> screens;
 std::map<wstring, int> levels, paused;
 std::map<std::pair<wstring, Channel>, unsigned> requests;
 View view;
+PopupStyle *activeStyle{};
 unsigned generation = 0, serial = 0;
 size_t selected = 0;
 bool shortcuts = true;
 bool allowRawVcp = false;
-int theme = 0;
+// Preserve the three existing INI values. Command 74 belongs to the offset editor.
+constexpr int autoMaterial = 3, autoCommand = 75;
+int theme = 0, material = autoMaterial;
+int backdropType(int choice, bool effectsAllowed, bool savingPower) {
+    if (!effectsAllowed || choice == 2 || (choice == autoMaterial && savingPower))
+        return 1;
+    // DWMSBT_AUTO is title-bar-only. This borderless popup needs the system transient role.
+    return choice == 1 ? 2 : 3;
+}
+bool useBackdrop = false;
+bool allowMotion() {
+    BOOL enabled = FALSE;
+    return SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && enabled &&
+           !GetSystemMetrics(SM_REMOTESESSION);
+}
+void updateBackdrop() {
+    HIGHCONTRAST contrast{sizeof(contrast)};
+    DWORD transparency = 1, size = sizeof transparency;
+    RegGetValueW(HKEY_CURRENT_USER, LR"(Software\Microsoft\Windows\CurrentVersion\Themes\Personalize)",
+                 L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &transparency, &size);
+    bool solid = !transparency || GetSystemMetrics(SM_REMOTESESSION) ||
+        (SystemParametersInfo(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+         (contrast.dwFlags & HCF_HIGHCONTRASTON));
+    // DWMWA_SYSTEMBACKDROP_TYPE, transient flyout or main window (Mica).
+    SYSTEM_POWER_STATUS power{};
+    bool saving = material == autoMaterial && GetSystemPowerStatus(&power) && power.SystemStatusFlag == 1;
+    int type = backdropType(material, !solid, saving);
+    MARGINS glass{-1, -1, -1, -1};
+    useBackdrop = type != 1 && SUCCEEDED(DwmSetWindowAttribute(window, 38, &type, sizeof type)) &&
+                  SUCCEEDED(DwmExtendFrameIntoClientArea(window, &glass));
+    if (!useBackdrop) {
+        MARGINS clear{};
+        type = 1;
+        DwmSetWindowAttribute(window, 38, &type, sizeof type);
+        DwmExtendFrameIntoClientArea(window, &clear);
+    }
+}
 struct Receipt {
     unsigned remaining{};
     bool failed{};
@@ -56,11 +98,19 @@ int receiptState(unsigned ticket) {
     receipts.erase(it);
     return state;
 }
+void refreshIcon();
 void updateTheme() {
     DWORD light = 0, size = sizeof light;
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+                 L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+    if (mono && tray.hIcon)
+        refreshIcon();
     view.light = theme == 1 || (theme == 0 && light != 0);
+    if (window)
+        updateBackdrop();
+    BOOL dark = !view.light;
+    if (window && FAILED(DwmSetWindowAttribute(window, 20, &dark, sizeof(dark))))
+        DwmSetWindowAttribute(window, 19, &dark, sizeof(dark));
     InvalidateRect(window, nullptr, FALSE);
 }
 bool locked = false, includeBar = true, scanning = false, menuOpen = false, idle = false, autoIdle = false,
@@ -128,11 +178,17 @@ void preferences(const wstring &exe = executablePath()) {
     idleMinutes = std::clamp(read(L"IdleMinutes", 5), 1, 1440);
     idleShade = std::clamp(read(L"IdleShade", 55), 0, 75);
     shades.tint = COLORREF(read(L"Tint", 0) & 0xffffff);
+    mono = read(L"MonoIcon", 0) != 0;
+    slim = read(L"Slim", 0) != 0;
+    normalMask = read(L"HiddenParts", 0);
+    hidden = slim ? int(GetPrivateProfileInt(L"Dimmer", L"SlimHiddenParts", slimMask, ini.c_str())) : normalMask;
+    material = std::clamp(read(L"Backdrop", autoMaterial), 0, autoMaterial);
     theme = read(L"Theme", 0);
     updateTheme();
     allowRawVcp = read(L"AllowRawVcp", 0) == 1;
     shortcuts = read(L"Shortcuts", 1);
     includeBar = read(L"IncludeTaskbar", 1);
+    desktopEffect.enabled = !selfTest && read(L"DimSystemPopups", 0) == 1;
     view.linked = read(L"Link", 0);
     autoIdle = read(L"Idle", 0);
     schedule = read(L"Schedule", 0);
@@ -150,16 +206,69 @@ void preferences(const wstring &exe = executablePath()) {
         times[2] = 22;
     }
 }
+bool sampling = false, editOffset = false;
+bool follows(const Display &d) {
+    return d.follow && !d.clone && !d.instance.empty();
+}
+int shadeFor(const Display &d) {
+    if (!paused.empty())
+        return 0;
+    if (follows(d) && d.windowsLevel >= 0 && d.windowsLevel <= 100)
+        return std::clamp(100 - d.windowsLevel + d.dimOffset, 0, 75);
+    return levels.contains(d.key) ? levels.at(d.key) : 0;
+}
+void followTimer() {
+    if (std::any_of(screens.begin(), screens.end(), follows))
+        SetTimer(window, 13, 1500, nullptr);
+    else
+        KillTimer(window, 13);
+}
+void setFollow(Display &d, bool enabled) {
+    if (d.follow == enabled)
+        return;
+    d.follow = enabled;
+    if (!ini.empty() && !WritePrivateProfileString(d.key.c_str(), L"FollowWindows", enabled ? L"1" : L"0",
+                                                   ini.c_str()))
+        message = L"Could not save Windows brightness preference";
+    followTimer();
+}
+bool releaseEffect() {
+    if (desktopEffect.release()) {
+        if (message == L"Windows could not restore desktop colors")
+            message.clear();
+        return true;
+    }
+    message = L"Windows could not restore desktop colors";
+    paint();
+    SetTimer(window, 19, 1000, nullptr);
+    return false;
+}
 void apply() {
+    KillTimer(window, 19);
     if (locked) {
+        releaseEffect();
         shades.clear();
         return;
     }
     auto effective = levels;
+    for (auto &d : screens)
+        effective[d.key] = shadeFor(d);
     if (idle)
         for (auto &d : screens)
             effective[d.key] = std::max(idleShade, effective[d.key]);
+    if (desktopEffect.enabled && !screens.empty() && !scanning &&
+        DesktopEffect::eligible(screens.size(), screens.front().hdr, screens.front().clone, includeBar) &&
+        GetSystemMetrics(SM_CMONITORS) == 1 && desktopEffect.update(effective[screens.front().key], shades.tint)) {
+        if (!shades.windows.empty())
+            shades.clear();
+        paint();
+        return;
+    }
+    if (!releaseEffect())
+        return; // Never stack a second shade over an unconfirmed desktop effect.
     if (!shades.apply(screens, effective, includeBar, window)) {
+        for (auto &d : screens)
+            setFollow(d, false);
         levels.clear();
         idle = false;
         message = L"Overlay failed. Dimming cleared.";
@@ -167,6 +276,8 @@ void apply() {
     paint();
 }
 bool probing = false;
+wstring hdrPending;
+int desiredHdr = -1;
 unsigned recoveryStep = 0;
 wstring preferredDisplay;
 std::set<wstring> knownHardware;
@@ -188,6 +299,7 @@ void displayEvent(const char *reason) {
         const char *hdr = d.hdr == Hdr::Active        ? "on"
                           : d.hdr == Hdr::Off         ? "off"
                           : d.hdr == Hdr::Mirrored    ? "mirror"
+                          : d.hdr == Hdr::LegacyColor ? "legacy-color"
                           : d.hdr == Hdr::Unsupported ? "sdr"
                                                       : "unknown";
         file << " [path=" << d.identified << " hdr=" << hdr << " white=" << d.range[Sdr].value
@@ -210,6 +322,7 @@ void invalidateInventory() {
     dragging = None;
     if (GetCapture() == window)
         ReleaseCapture();
+    sampling = false;
     scanning = true;
     requests.clear();
     worker.cancel(++generation);
@@ -220,6 +333,7 @@ void rescan() {
     if (GetCapture() == window)
         ReleaseCapture();
     dragging = None;
+    sampling = false;
     scanning = true;
     requests.clear();
     cancelPending();
@@ -236,6 +350,8 @@ void persist() {
 }
 void remember() { SetTimer(window, 8, 400, nullptr); }
 void loadLimits(Display &d) {
+    d.dimOffset = std::clamp(int(GetPrivateProfileInt(d.key.c_str(), L"DimOffset", 0, ini.c_str())), -75, 75);
+    d.follow = GetPrivateProfileInt(d.key.c_str(), L"FollowWindows", 0, ini.c_str()) == 1;
     if (!levels.contains(d.key) && !paused.contains(d.key)) {
         auto &target = paused.empty() ? levels : paused;
         target[d.key] = std::clamp(int(GetPrivateProfileInt(d.key.c_str(), L"Shade", 0, ini.c_str())), 0, 75);
@@ -292,6 +408,23 @@ bool probeMatches(const vector<Display> &old, const vector<Display> &next) {
     }
     return true;
 }
+void sampleWindows() {
+    if (sampling || locked || scanning || !paused.empty() || !requests.empty() || dragging != None)
+        return;
+    Job job{generation, {}};
+    job.serial = serial;
+    job.sample = true;
+    for (auto &d : screens)
+        if (follows(d)) {
+            Display target{};
+            target.key = d.key;
+            job.result.push_back(target);
+        }
+    if (!job.result.empty()) {
+        sampling = true;
+        worker.submit(std::move(job));
+    }
+}
 void queueProbe() {
     if (locked || scanning || probing || !requests.empty() || dragging != None || menuOpen)
         return;
@@ -314,6 +447,23 @@ void complete(Job &j) {
     }
     if (j.generation != generation)
         return;
+    if (j.sample) {
+        sampling = false;
+        if (locked || scanning || !paused.empty() || j.serial != serial || dragging != None)
+            return;
+        bool changed = false;
+        for (auto &d : screens)
+            for (auto &n : j.result)
+                if (follows(d) && d.key == n.key && d.instance == n.instance && n.windowsLevel >= 0 &&
+                    n.windowsLevel <= 100 && n.windowsLevel != d.windowsLevel) {
+                    d.windowsLevel = n.windowsLevel;
+                    d.range[Light].value = inverseLevel(n.windowsLevel, d.midpoint);
+                    changed = true;
+                }
+        if (changed)
+            apply();
+        return;
+    }
     if (j.probe) {
         probing = false;
         if (locked || scanning || j.serial != serial || dragging != None || !requests.empty() || menuOpen)
@@ -329,13 +479,25 @@ void complete(Job &j) {
                         bool modeChanged = d.hdr != n.hdr;
                         d.hdr = n.hdr;
                         d.range[Sdr] = n.range[Sdr];
-                        if (modeChanged)
+                        if (modeChanged) {
                             displayEvent("mode-change");
+                            if (desktopEffect.enabled)
+                                apply();
+                        }
                         paint();
                     }
                     if (unhealthy(d) && !recoveryStep)
                         retryInventory();
                 }
+        return;
+    }
+    if (j.channel == SetHdr) {
+        if (j.actual < 0) {
+            hdrPending.clear();
+            message = L"Windows declined the HDR change";
+        }
+        SetTimer(window, 2, 650, nullptr);
+        paint();
         return;
     }
     if (j.key.empty()) {
@@ -359,6 +521,14 @@ void complete(Job &j) {
             if (screens[i].key == old)
                 selected = i;
         scanning = false;
+        if (!hdrPending.empty()) {
+            bool confirmed = std::any_of(screens.begin(), screens.end(), [](const Display &d) {
+                return d.key == hdrPending && canToggle(d) && int(d.hdr == Hdr::Active) == desiredHdr;
+            });
+            message = confirmed ? L"" : L"HDR change not confirmed";
+            hdrPending.clear();
+        }
+        followTimer();
         displayEvent("inventory");
         KillTimer(window, 11);
         bool warming = recoveryStep < 3 &&
@@ -391,6 +561,11 @@ void complete(Job &j) {
                     retryInventory();
                 } else if (j.actual != j.target)
                     message = L"Monitor returned " + to_wstring(j.actual) + L"%";
+                if (j.channel == Light && !d.instance.empty() && j.actual >= 0) {
+                    d.windowsLevel = j.actual;
+                    if (follows(d))
+                        apply();
+                }
                 d.range[j.channel].value = j.channel == Light ? inverseLevel(j.actual, d.midpoint) : j.actual;
             }
     }
@@ -430,8 +605,10 @@ void adjust(Control control, int n, bool all = false) {
                 writeLevel(d, Light, n);
             else if (control == WhiteLevel)
                 writeLevel(d, Sdr, n);
-            else
+            else {
+                setFollow(d, false);
                 levels[d.key] = std::clamp(n, 0, 75);
+            }
         }
     if (control == Shade) {
         remember();
@@ -443,6 +620,10 @@ void adjust(Control control, int n, bool all = false) {
 void preset(int i, bool all = false) {
     if (locked || scanning || screens.empty())
         return;
+    if (!paused.empty()) {
+        levels.swap(paused);
+        paused.clear();
+    }
     auto index = to_wstring(i);
     for (auto &d : screens)
         if (all || view.linked || &d == &screens[selected]) {
@@ -459,6 +640,8 @@ void preset(int i, bool all = false) {
     apply();
 }
 void clearShade() {
+    for (auto &d : screens)
+        setFollow(d, false);
     for (auto &[key, n] : paused)
         levels[key] = 0;
     paused.clear();
@@ -469,6 +652,7 @@ void clearShade() {
     persist();
     idle = false;
     message.clear();
+    releaseEffect();
     shades.clear();
     paint();
 }
@@ -565,6 +749,8 @@ void timers() {
 }
 void refreshView() {
     view.note = message;
+    view.following = false;
+    view.hdrEnabled = false;
     view.white = -1;
     view.hdr = L"Checking HDR";
     if (editing != None)
@@ -583,12 +769,18 @@ void refreshView() {
         view.white = d.range[Sdr].value;
         view.hdr = d.hdr == Hdr::Active        ? L"HDR on"
                    : d.hdr == Hdr::Off         ? L"HDR off"
+                   : d.hdr == Hdr::LegacyColor ? L"Advanced color"
                    : d.hdr == Hdr::Unsupported ? L"SDR display"
                    : d.hdr == Hdr::Mirrored    ? L"Mirrored"
                                                : L"Checking HDR";
+        view.hdrEnabled = canToggle(d) && !scanning && !locked && hdrPending.empty();
+        if (hdrPending == d.key)
+            view.hdr = L"Switching HDR…";
         if (unhealthy(d) && view.note.empty())
             view.note = L"Rechecking display connection…";
-        view.shade = levels[d.key];
+        view.offset = d.dimOffset;
+        view.following = follows(d) && paused.empty();
+        view.shade = shadeFor(d);
         if (view.note.empty()) {
             view.note = view.brightness < 0  ? (view.white >= 0 ? L"Windows HDR" : L"Software dimming only")
                         : d.instance.empty() ? L"DDC/CI"
@@ -606,7 +798,43 @@ void refreshView() {
     else if (!requests.empty())
         view.note = L"Adjusting monitor…";
 }
-void place() {
+BYTE monitorOpacity(HMONITOR monitor) {
+    for (auto &d : screens) {
+        if (d.monitor != monitor)
+            continue;
+        auto layer = shades.windows.find(d.key);
+        BYTE alpha{};
+        if (layer != shades.windows.end() && GetLayeredWindowAttributes(layer->second, nullptr, &alpha, nullptr))
+            return alpha;
+    }
+    return 0;
+}
+void shadePanel(Graphics &g, int w, int h, COLORREF tint, BYTE opacity) {
+    if (!opacity)
+        return;
+    g.ResetTransform();
+    SolidBrush brush(Color(opacity, GetRValue(tint), GetGValue(tint), GetBValue(tint)));
+    g.FillRectangle(&brush, 0, 0, w, h);
+}
+void arrange() {
+    refreshView();
+    layout(view.white >= 0, editing != None || !message.empty(), editOffset && view.following);
+    if (view.about) {
+        std::fill_n(boxes, Count, Box{});
+        boxes[AboutBack] = {18, 310, 328, 38};
+        height = 366;
+    }
+    if (!boxes[view.focus].w)
+        view.focus = None;
+    if (!boxes[view.hover].w)
+        view.hover = None;
+}
+ULONGLONG motionStart = 0;
+int restingY{}, offsetY{};
+void place(bool animate = false) {
+    KillTimer(window, 14);
+    motionStart = 0;
+    arrange();
     NOTIFYICONIDENTIFIER id{sizeof(id), window, 1};
     RECT icon{};
     POINT p{};
@@ -625,13 +853,23 @@ void place() {
     int w = int(width * scale + .5f), h = int(height * scale + .5f), gap = int(9 * scale);
     int x = std::clamp<int>(p.x - w / 2, a.left + gap, std::max<int>(a.left + gap, a.right - w - gap));
     int y = p.y < (a.top + a.bottom) / 2 ? a.top + gap : a.bottom - h - gap;
+    restingY = y;
+    if (animate && allowMotion() && SetTimer(window, 14, 15, nullptr)) {
+        motionStart = GetTickCount64();
+        offsetY = y == a.top + gap ? -gap : gap;
+        y += offsetY;
+    }
     SetWindowPos(window, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
-void openPanel() {
+void openPanel(bool about = false) {
+    view.about = about;
+    endEntry();
+    if (material == autoMaterial)
+        updateTheme();
     queueProbe();
     KillTimer(window, 7);
 
-    place();
+    place(!IsWindowVisible(window));
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     paint();
@@ -656,7 +894,32 @@ void bindKeys() {
     }
 }
 void stopWheel();
+enum AppearanceCommand { SlimMode = 80, MonoIcon, ResetAppearance, SelectDisplay, ToggleLink, FirstPart };
+static_assert(SlimMode > 70 && FirstPart + Parts <= 100);
+bool leadingRepair = false, deferredRepair = false, hookFallback = false;
+void requestRepair() {
+    if (!includeBar || locked || shades.windows.empty())
+        return;
+    if (menuOpen) {
+        deferredRepair = true;
+        return;
+    }
+    // Don't reset the first deadline during a stream of shell events.
+    if (!leadingRepair)
+        leadingRepair = SetTimer(window, 17, 40, nullptr) != 0;
+    SetTimer(window, 15, 380, nullptr);
+    SetTimer(window, 18, 900, nullptr);
+}
+void finishMenu() {
+    menuOpen = false;
+    if (deferredRepair) {
+        deferredRepair = false;
+        requestRepair();
+    }
+}
 void menu(bool devices) {
+    if (menuOpen || locked)
+        return;
     HMENU root = CreatePopupMenu();
     auto add = [&](int id, const wstring &title, bool checked = false, bool enabled = true) {
         AppendMenu(root, MF_STRING | (checked ? MF_CHECKED : 0) | (enabled ? 0 : MF_GRAYED), id,
@@ -670,8 +933,42 @@ void menu(bool devices) {
         add(2, L"Refresh displays");
     } else {
         add(1, L"Open Dimmer");
+        HMENU appearance = CreatePopupMenu();
+        auto option = [&](int id, const wchar_t *name, bool checked) {
+            AppendMenu(appearance, MF_STRING | (checked ? MF_CHECKED : 0), id, name);
+        };
+        HMENU materials = CreatePopupMenu();
+        AppendMenu(materials, MF_STRING | (material == autoMaterial ? MF_CHECKED : 0), autoCommand,
+                   L"Auto (system)");
+        const wchar_t *choices[] = {L"Windows flyout", L"Mica", L"Solid"};
+        for (int i = 0; i < 3; ++i)
+            AppendMenu(materials, MF_STRING | (material == i ? MF_CHECKED : 0), 71 + i, choices[i]);
+        AppendMenu(appearance, MF_POPUP, UINT_PTR(materials), L"Backdrop");
+        option(SlimMode, L"Slim mode", slim);
+        option(MonoIcon, L"Monochrome tray icon", mono);
+        AppendMenu(appearance, MF_SEPARATOR, 0, nullptr);
+        const wchar_t *names[Parts] = {L"Popup icon", L"Title", L"HDR / SDR button", L"Display selector",
+            L"Brightness", L"SDR brightness when available", L"Extra dim", L"Presets",
+            L"Status line", L"Link displays", L"Clear dimming", L"Three-dot menu", L"Slider titles"};
+        for (int i = 0; i < Parts; ++i)
+            option(FirstPart + i, names[i], shown(Part(i)));
+        AppendMenu(appearance, MF_SEPARATOR, 0, nullptr);
+        AppendMenu(appearance, MF_STRING, ResetAppearance, L"Reset appearance");
+        AppendMenu(root, MF_POPUP, UINT_PTR(appearance), L"Appearance");
+        if (!shown(Selector))
+            add(SelectDisplay, L"Select display…");
+        if (!shown(Linking))
+            add(ToggleLink, L"Link displays", view.linked);
         add(2, L"Refresh displays");
+        if (!screens.empty()) {
+            auto &d = screens[selected];
+            add(38, L"Extra dim follows Windows brightness", d.follow,
+                d.follow || (!d.clone && !d.instance.empty() && !scanning));
+        }
+        if (!screens.empty() && follows(screens[selected]))
+            add(74, L"Edit dim offset", editOffset, paused.empty());
         add(3, L"Include taskbar", includeBar);
+        add(77, L"Dim system popups (single SDR display)", desktopEffect.enabled, includeBar);
         add(37, L"Scroll over tray icon", wheelEnabled);
         add(12, L"Global keyboard shortcuts", shortcuts);
         add(4, L"Dim after " + to_wstring(idleMinutes) + L" min idle", autoIdle);
@@ -732,6 +1029,7 @@ void menu(bool devices) {
         add(9, L"Clear dimming");
         add(10, L"Turn displays off");
         sep();
+        add(76, L"About Dimmer Native");
         add(11, L"Exit Dimmer");
     }
     POINT p;
@@ -739,13 +1037,26 @@ void menu(bool devices) {
     menuOpen = true;
     SetForegroundWindow(window);
     unsigned menuGeneration = generation;
-    int id = TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, window, nullptr);
+    PopupStyle style;
+    style.prepare(root, p, view.light, shades.tint,
+                  monitorOpacity(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST)));
+    activeStyle = &style;
+    int id = TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, window, nullptr);
+    activeStyle = nullptr;
     DestroyMenu(root);
-    menuOpen = false;
+    finishMenu();
+    if (!id && GetForegroundWindow() != window)
+        ShowWindow(window, SW_HIDE);
     PostMessage(window, WM_NULL, 0, 0);
     message.clear();
     if ((menuGeneration != generation || locked) && id != 11 && id != 9)
         return;
+    if (id >= FirstPart && id < FirstPart + Parts) {
+        hidden ^= 1 << (id - FirstPart);
+        save(slim ? L"SlimHiddenParts" : L"HiddenParts", hidden);
+        if (!slim)
+            normalMask = hidden;
+    }
     if (id >= 100 && size_t(id - 100) < screens.size()) {
         selected = id - 100;
         preferredDisplay = screens[selected].key;
@@ -755,7 +1066,7 @@ void menu(bool devices) {
         auto &d = screens[selected];
         if (d.range[Light].value >= 0)
             presets[i][0] = d.range[Light].value;
-        presets[i][1] = levels[d.key];
+        presets[i][1] = shadeFor(d);
         save((L"Brightness" + to_wstring(i)).c_str(), presets[i][0]);
         save((L"Shade" + to_wstring(i)).c_str(), presets[i][1]);
         message = L"Preset saved";
@@ -780,6 +1091,56 @@ void menu(bool devices) {
         theme = (theme + 1) % 3;
         save(L"Theme", theme);
         updateTheme();
+        break;
+    case 74:
+        editOffset = !editOffset;
+        if (editOffset && !IsWindowVisible(window))
+            openPanel();
+        break;
+    case autoCommand:
+    case 71:
+    case 72:
+    case 73:
+        material = id == autoCommand ? autoMaterial : id - 71;
+        save(L"Backdrop", material);
+        updateTheme();
+        break;
+    case SlimMode:
+        slim = !slim;
+        hidden = slim ? int(GetPrivateProfileInt(L"Dimmer", L"SlimHiddenParts", slimMask, ini.c_str())) : normalMask;
+        save(L"Slim", slim);
+        break;
+    case MonoIcon:
+        mono = !mono;
+        save(L"MonoIcon", mono);
+        refreshIcon();
+        break;
+    case ResetAppearance:
+        material = autoMaterial;
+        save(L"Backdrop", material);
+        updateTheme();
+        hidden = normalMask = 0;
+        mono = slim = false;
+        save(L"SlimHiddenParts", slimMask);
+        save(L"HiddenParts", 0);
+        save(L"MonoIcon", 0);
+        save(L"Slim", 0);
+        refreshIcon();
+        break;
+    case SelectDisplay:
+        menu(true);
+        break;
+    case ToggleLink:
+        view.linked = !view.linked;
+        save(L"Link", view.linked);
+        break;
+    case 38:
+        if (!screens.empty()) {
+            auto &d = screens[selected];
+            setFollow(d, !d.follow);
+            sampleWindows();
+            apply();
+        }
         break;
     case 37:
         wheelEnabled = !wheelEnabled;
@@ -811,6 +1172,11 @@ void menu(bool devices) {
         break;
     case 2:
         rescan();
+        break;
+    case 77:
+        desktopEffect.enabled = !desktopEffect.enabled;
+        save(L"DimSystemPopups", desktopEffect.enabled);
+        apply();
         break;
     case 3:
         includeBar = !includeBar;
@@ -857,6 +1223,9 @@ void menu(bool devices) {
         save(L"Shortcuts", shortcuts);
         bindKeys();
         break;
+    case 76:
+        openPanel(true);
+        break;
     case 11:
         PostMessage(window, WM_CLOSE, 0, 0);
         break;
@@ -866,6 +1235,43 @@ void menu(bool devices) {
 
 void activate(Control c) {
     switch (c) {
+    case AboutBack:
+        openPanel();
+        break;
+    case LessDim:
+    case MoreDim:
+    case ResetOffset: {
+        if (locked || scanning || !editOffset || screens.empty() || !paused.empty())
+            return;
+        auto &d = screens[selected];
+        if (!follows(d))
+            return;
+        int next = c == ResetOffset ? 0 : std::clamp(d.dimOffset + (c == MoreDim ? 1 : -1), -75, 75);
+        if (!WritePrivateProfileString(d.key.c_str(), L"DimOffset", to_wstring(next).c_str(), ini.c_str())) {
+            message = L"Could not save dim offset";
+            paint();
+            return;
+        }
+        d.dimOffset = next;
+        apply();
+        break;
+    }
+    case HdrButton: {
+        if (locked || scanning || !hdrPending.empty() || screens.empty())
+            break;
+        auto &d = screens[selected];
+        if (!canToggle(d)) {
+            message = L"HDR unavailable on this display";
+            paint();
+            break;
+        }
+        message.clear();
+        hdrPending = d.key;
+        desiredHdr = d.hdr == Hdr::Off ? 1 : 0;
+        worker.submit({generation, d.key, SetHdr, desiredHdr, ++serial});
+        paint();
+        break;
+    }
     case Device:
         menu(true);
         break;
@@ -894,7 +1300,7 @@ void step(Control c, int delta) {
         return;
     auto &d = screens[selected];
     int n =
-        c == Shade ? (paused.empty() ? levels : paused)[d.key] : d.range[c == WhiteLevel ? Sdr : Light].value;
+        c == Shade ? (paused.empty() ? shadeFor(d) : paused[d.key]) : d.range[c == WhiteLevel ? Sdr : Light].value;
     if (n >= 0)
         adjust(c, n + delta);
 }
@@ -904,10 +1310,26 @@ HICON icon() {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.Clear(Color(0, 0, 0, 0));
     g.ScaleTransform(1.25f, 1.25f);
-    sun(g, 13, 13, amber);
+    DWORD light = 0, size = sizeof light;
+    if (mono)
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+    sun(g, 13, 13, mono ? (light ? 0xff151515 : 0xffffffff) : amber);
     HICON h{};
     image.GetHICON(&h);
     return h;
+}
+void refreshIcon() {
+    auto next = icon();
+    if (!next)
+        return;
+    auto old = tray.hIcon;
+    tray.hIcon = next;
+    auto update = tray;
+    update.uFlags = NIF_ICON;
+    Shell_NotifyIcon(NIM_MODIFY, &update);
+    if (old)
+        DestroyIcon(old);
 }
 bool registerTray() {
     tray.hWnd = window;
@@ -920,19 +1342,23 @@ bool registerTray() {
     tray.uVersion = NOTIFYICON_VERSION_4;
     return Shell_NotifyIcon(NIM_SETVERSION, &tray);
 }
-// Only subscribe while the pointer is over our tray rectangle. Explorer owns the
-// icon, so ordinary WM_MOUSEWHEEL notifications go to Explorer, not this window.
+// Listen only while the panel is visible or the icon is being hovered.
+// Explorer may handle taskbar clicks without changing the foreground window.
 RECT wheelRect{};
-bool wheelActive = false;
+bool wheelActive = false, mouseListening = false;
 int wheelRemainder = 0;
-void stopWheel() {
-    if (!wheelActive)
+void listenForMouse(bool needed) {
+    if (mouseListening == needed)
         return;
-    RAWINPUTDEVICE mouse{1, 2, RIDEV_REMOVE, nullptr};
-    RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+    RAWINPUTDEVICE mouse{1, 2, DWORD(needed ? RIDEV_INPUTSINK : RIDEV_REMOVE), needed ? window : nullptr};
+    if (RegisterRawInputDevices(&mouse, 1, sizeof(mouse)))
+        mouseListening = needed;
+}
+void stopWheel() {
     KillTimer(window, 6);
     wheelActive = false;
     wheelRemainder = 0;
+    listenForMouse(!locked && IsWindowVisible(window));
 }
 bool onIcon() {
     POINT cursor{};
@@ -944,21 +1370,44 @@ void watchWheel() {
     NOTIFYICONIDENTIFIER id{sizeof(id), window, 1};
     if (FAILED(Shell_NotifyIconGetRect(&id, &wheelRect)) || !onIcon())
         return;
-    RAWINPUTDEVICE mouse{1, 2, RIDEV_INPUTSINK, window};
-    wheelActive = RegisterRawInputDevices(&mouse, 1, sizeof(mouse)) != FALSE;
+    listenForMouse(true);
+    wheelActive = mouseListening;
     if (wheelActive)
         SetTimer(window, 6, 150, nullptr);
 }
-void wheelInput(LPARAM lp) {
-    if (!wheelActive || !onIcon()) {
-        stopWheel();
+void dismissPanel() {
+    if (!IsWindowVisible(window))
         return;
-    }
+    endEntry();
+    view.about = false;
+    dismissed = GetTickCount64();
+    SetTimer(window, 3, 120, nullptr);
+    SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE |
+                 SWP_NOSIZE | SWP_NOZORDER);
+    listenForMouse(!locked && wheelActive);
+    motionStart = 0;
+    KillTimer(window, 14);
+}
+void outsidePress(POINT point) {
+    RECT panel{};
+    if (!IsWindowVisible(window) || menuOpen || dragging != None || GetCapture() == window ||
+        !GetWindowRect(window, &panel) || PtInRect(&panel, point))
+        return;
+    dismissPanel();
+}
+void mouseInput(LPARAM lp) {
     RAWINPUT input{};
     UINT bytes = sizeof(input);
     if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &input, &bytes, sizeof(RAWINPUTHEADER)) ==
-            UINT(-1) ||
-        input.header.dwType != RIM_TYPEMOUSE || !(input.data.mouse.usButtonFlags & RI_MOUSE_WHEEL))
+            UINT(-1) || input.header.dwType != RIM_TYPEMOUSE)
+        return;
+    const auto flags = input.data.mouse.usButtonFlags;
+    if (flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN |
+                 RI_MOUSE_BUTTON_4_DOWN | RI_MOUSE_BUTTON_5_DOWN)) {
+        DWORD pos = GetMessagePos();
+        outsidePress({short(LOWORD(pos)), short(HIWORD(pos))});
+    }
+    if (!(flags & RI_MOUSE_WHEEL) || !wheelActive || !onIcon())
         return;
     wheelRemainder += short(input.data.mouse.usButtonData);
     int steps = wheelRemainder / WHEEL_DELTA;
@@ -969,13 +1418,12 @@ void wheelInput(LPARAM lp) {
 void CALLBACK shellEvent(HWINEVENTHOOK, DWORD event, HWND h, LONG object, LONG, DWORD, DWORD) {
     if (!h || shades.windows.empty() || !includeBar || object != OBJID_WINDOW)
         return;
-    if (event != EVENT_SYSTEM_FOREGROUND && h != GetDesktopWindow()) {
-        wchar_t name[64]{};
-        GetClassName(h, name, 64);
-        if (wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd"))
-            return;
-    }
-    PostMessage(window, repair, 0, 0);
+    if (event == EVENT_OBJECT_HIDE)
+        return;
+    HWND root = GetAncestor(h, GA_ROOT);
+    if (event != EVENT_SYSTEM_FOREGROUND && h != GetDesktopWindow() && !shellSurface(root))
+        return;
+    requestRepair();
 }
 LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (restartMsg && msg == restartMsg) {
@@ -986,6 +1434,20 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     int x = int(short(LOWORD(lp)) / scale), y = int(short(HIWORD(lp)) / scale);
     switch (msg) {
+    case WM_MEASUREITEM:
+        if (activeStyle && activeStyle->measure(reinterpret_cast<MEASUREITEMSTRUCT *>(lp)))
+            return TRUE;
+        break;
+    case WM_DRAWITEM:
+        if (activeStyle && activeStyle->draw(reinterpret_cast<DRAWITEMSTRUCT *>(lp)))
+            return TRUE;
+        break;
+    case WM_DWMCOMPOSITIONCHANGED:
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+    case WM_THEMECHANGED:
+        if (window)
+            updateTheme();
+        break;
     case cli::resultMessage:
         return receiptState(unsigned(wp));
     case WM_COPYDATA: {
@@ -1029,6 +1491,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     if (!paused.empty())
                         levels.swap(paused);
                     paused.clear();
+                    setFollow(d, false);
                     levels[d.key] = c.value;
                 } else if (c.action == cli::Vcp) {
                     if (!d.identified || d.clone || !d.instance.empty())
@@ -1065,33 +1528,49 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return receipts.contains(ticket) ? ticket : unsigned(changed);
     }
     case WM_PAINT: {
+        int oldHeight = height;
+        arrange();
+        if (height != oldHeight && IsWindowVisible(h))
+            place();
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
         RECT r;
         GetClientRect(h, &r);
         if (r.right && r.bottom) {
-            Bitmap bitmap(r.right, r.bottom);
+            // Preserve premultiplied alpha when copying to the extended DWM frame.
+            std::vector<DWORD> pixels(size_t(r.right) * r.bottom);
+            Bitmap bitmap(r.right, r.bottom, r.right * 4, PixelFormat32bppPARGB,
+                          reinterpret_cast<BYTE *>(pixels.data()));
             {
                 Graphics buffer(&bitmap);
-                refreshView();
-                render(buffer, view, scale);
+                render(buffer, view, scale, useBackdrop);
+                // The flyout sits above the passive shade. Match its actual monitor, not the selected one.
+                auto monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                shadePanel(buffer, r.right, r.bottom, shades.tint, monitorOpacity(monitor));
             }
-            Graphics screen(dc);
-            screen.DrawImage(&bitmap, 0, 0, r.right, r.bottom);
+            BITMAPINFO info{};
+            info.bmiHeader = {sizeof(BITMAPINFOHEADER), r.right, -r.bottom, 1, 32, BI_RGB};
+            SetDIBitsToDevice(dc, 0, 0, r.right, r.bottom, 0, 0, 0, r.bottom, pixels.data(), &info,
+                              DIB_RGB_COLORS);
         }
         EndPaint(h, &ps);
         return 0;
     }
     case WM_ERASEBKGND:
         return 1;
-    case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE)
-            endEntry();
-        if (LOWORD(wp) == WA_INACTIVE && !menuOpen && IsWindowVisible(h)) {
-            SetTimer(h, 3, 120, nullptr);
-            dismissed = GetTickCount64();
-            ShowWindow(h, SW_HIDE);
+    case WM_SHOWWINDOW:
+        if (!wp) {
+            view.about = false;
+            KillTimer(h, 14);
+            motionStart = 0;
         }
+        listenForMouse(!locked && (wp || wheelActive));
+        if (!wp)
+            endEntry();
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE && !menuOpen)
+            dismissPanel();
         return 0;
     case WM_MOUSEMOVE: {
         Control c = hit(x, y);
@@ -1117,7 +1596,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (screens.empty() ||
                 (c != Shade && screens[selected].range[c == WhiteLevel ? Sdr : Light].value < 0))
                 return 0;
-            if (x >= 250 && y < boxes[c].y + 28) {
+            if (shown(SliderTitles) ? x >= 250 && y < boxes[c].y + 28 : x >= 264) {
                 editing = c;
                 view.focus = c;
                 paint();
@@ -1136,13 +1615,24 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (GetCapture() == h)
             ReleaseCapture();
         return 0;
-    case WM_MOUSEWHEEL:
-        step(view.hover == Shade        ? Shade
-             : view.hover == WhiteLevel ? WhiteLevel
-                                        : Brightness,
-             GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5);
+    case WM_MOUSEWHEEL: {
+        POINT cursor{short(LOWORD(lp)), short(HIWORD(lp))};
+        if (ScreenToClient(h, &cursor)) {
+            auto c = hit(int(cursor.x / scale), int(cursor.y / scale));
+            if (c == Shade || c == WhiteLevel || c == Brightness)
+                step(c, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5);
+        }
+        return 0;
+    }
+    case WM_CONTEXTMENU:
+        if (!menuOpen)
+            menu(false);
         return 0;
     case WM_KEYDOWN:
+        if (view.about && (wp == VK_ESCAPE || wp == VK_BACK)) {
+            openPanel();
+            return 0;
+        }
         if (wp >= VK_NUMPAD0 && wp <= VK_NUMPAD9)
             wp = wp - VK_NUMPAD0 + '0';
         if ((view.focus == Brightness || view.focus == Shade || view.focus == WhiteLevel) && wp >= '0' &&
@@ -1177,13 +1667,17 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_ESCAPE)
             ShowWindow(h, SW_HIDE);
         if (wp == VK_TAB) {
-            int i = view.focus + (GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
-            view.focus = Control(i < 1 ? Count - 1 : i >= Count ? 1 : i);
+            int direction = GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
+            do {
+                int i = view.focus + direction;
+                view.focus = Control(i < 1 ? Count - 1 : i >= Count ? 1 : i);
+            } while (!boxes[view.focus].w);
             paint();
         }
-        if (wp == VK_RETURN || wp == VK_SPACE)
+        if ((wp == VK_RETURN || wp == VK_SPACE) && !(lp & (1LL << 30)))
             activate(view.focus);
-        if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN)
+        if ((view.focus == Shade || view.focus == Brightness || view.focus == WhiteLevel) &&
+            (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN))
             step(view.focus == Shade        ? Shade
                  : view.focus == WhiteLevel ? WhiteLevel
                                             : Brightness,
@@ -1208,7 +1702,9 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         else {
                             if (!paused.empty())
                                 levels.swap(paused);
-                            levels[d.key] = std::clamp(levels[d.key] + delta, 0, 75);
+                            int base = paused.empty() ? shadeFor(d) : levels[d.key];
+                            setFollow(d, false);
+                            levels[d.key] = std::clamp(base + delta, 0, 75);
                             paused.clear();
                             remember();
                         }
@@ -1220,7 +1716,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_INPUT:
-        wheelInput(lp);
+        mouseInput(lp);
         return DefWindowProc(h, msg, wp, lp);
     case trayEvent:
         switch (LOWORD(lp)) {
@@ -1249,6 +1745,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         [[fallthrough]];
     case WM_DISPLAYCHANGE:
+        // A USB device event is not evidence that the active display changed.
+        if (msg == WM_DISPLAYCHANGE)
+            releaseEffect();
+        [[fallthrough]];
     case WM_SETTINGCHANGE:
         if (msg == WM_SETTINGCHANGE && window)
             updateTheme();
@@ -1263,8 +1763,12 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMSUSPEND)
+        if (material == autoMaterial && (wp == PBT_APMPOWERSTATUSCHANGE || wp == PBT_APMRESUMEAUTOMATIC))
+            updateTheme();
+        if (wp == PBT_APMSUSPEND) {
+            releaseEffect();
             invalidateInventory();
+        }
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
             SetTimer(h, 2, 750, nullptr);
         return TRUE;
@@ -1273,6 +1777,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             locked = true;
             invalidateInventory();
             stopWheel();
+            releaseEffect();
             shades.clear();
             ShowWindow(h, SW_HIDE);
         }
@@ -1281,12 +1786,36 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             rescan();
         }
         return 0;
-    case repair:
-        SetTimer(h, 3, 120, nullptr);
-        return 0;
     case WM_TIMER:
-        if (wp != 4 && wp != 6 && wp != 9 && wp != 10)
+        if (wp == 14) {
+            if (motionStart && IsWindowVisible(h)) {
+                double left = std::max(0.0, 1.0 - (GetTickCount64() - motionStart) / 140.0);
+                RECT bounds{};
+                GetWindowRect(h, &bounds);
+                SetWindowPos(h, nullptr, bounds.left, restingY + int(offsetY * left * left * left),
+                             0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+                if (left > 0)
+                    return 0;
+            }
+            motionStart = 0;
+            KillTimer(h, 14);
+            return 0;
+        }
+        if (wp != 4 && wp != 6 && wp != 9 && wp != 10 && wp != 13)
             KillTimer(h, wp);
+        if (wp == 19 && desktopEffect.active) {
+            if (locked || scanning)
+                releaseEffect();
+            else
+                apply();
+        }
+        if (wp == 10 || wp == 13)
+            for (auto &job : worker.take())
+                complete(job);
+        if (wp == 13)
+            sampleWindows();
+        if (wp == 10 && desktopEffect.enabled && !scanning && !locked && !menuOpen && dragging == None)
+            apply();
         if (wp == 10 || wp == 12)
             queueProbe();
         if (wp == 11 && !locked) {
@@ -1308,8 +1837,18 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (IsWindowVisible(h))
                 place();
         }
-        if (wp == 3 && includeBar && shades.behindBar())
-            apply();
+        if (wp == 17)
+            leadingRepair = false;
+        if ((wp == 3 || wp == 15 || wp == 17 || wp == 18 || (wp == 10 && hookFallback)) &&
+            includeBar && !locked && !shades.windows.empty()) {
+            if (menuOpen)
+                deferredRepair = true;
+            else if (shades.behindShell()) {
+                bool raised = shades.raise(h);
+                if (wp == 18 && (!raised || shades.behindShell()))
+                    displayEvent(raised ? "shell-still-above" : "shell-raise-failed");
+            }
+        }
         if (wp == 4)
             tick();
         if (wp == 5 && !registerTray()) {
@@ -1320,6 +1859,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ENDSESSION:
         if (!wp)
             return 0;
+        releaseEffect();
         persist();
         [[fallthrough]];
     case WM_CLOSE:
@@ -1337,6 +1877,29 @@ int check(bool overlay, bool verifyBacklight) {
         if (!ok)
             errors++;
     };
+    Job inventory{1, {}}, probeJob{1, {}};
+    probeJob.probe = true;
+    expect(!Worker::supersedes(probeJob, inventory) && !Worker::supersedes(inventory, probeJob) &&
+           Worker::supersedes(probeJob, probeJob), "probes never coalesce with inventory reads");
+    expect(DesktopEffectTest::run(), "retry failed color restore without touching external transforms");
+    auto neutral = DesktopEffect::shade(0, 0);
+    auto dimmed = DesktopEffect::shade(64, 0);
+    auto rounded = dimmed;
+    rounded.v[1][0] = -0.f;
+    expect(DesktopEffect::same(dimmed, rounded), "negative zero retains desktop effect ownership");
+    rounded.v[0][0] += 0.0000001f;
+    expect(DesktopEffect::confirms(dimmed, rounded) && !DesktopEffect::same(dimmed, rounded) &&
+           !DesktopEffect::confirms(dimmed, neutral), "readback tolerance does not weaken ownership checks");
+    expect(DesktopEffect::same(neutral, DesktopEffect::shade(0, RGB(60,19,0))) &&
+           !DesktopEffect::same(neutral, dimmed) && dimmed.v[0][0] > .359f && dimmed.v[0][0] < .361f &&
+           dimmed.v[3][3] == 1 && DesktopEffect::shade(99, 0).v[1][1] == .25f,
+           "desktop dimming maps RGB and preserves alpha and visibility cap");
+    expect(DesktopEffect::eligible(1, Hdr::Unsupported, false, true) &&
+           !DesktopEffect::eligible(1, Hdr::Active, false, true) &&
+           !DesktopEffect::eligible(2, Hdr::Off, false, true) &&
+           !DesktopEffect::eligible(1, Hdr::Off, true, true) &&
+           !DesktopEffect::eligible(1, Hdr::Off, false, false) && !desktopEffect.enabled,
+           "desktop color effect excludes HDR, clones, separate monitors and self-tests");
     Range r{10, 210, 50};
     expect(r.raw(50) == 110 && r.percent(110) == 50 && r.raw(-1) == 10 && r.raw(112) == 210 &&
                Range{}.percent(0) == -1,
@@ -1384,6 +1947,8 @@ int check(bool overlay, bool verifyBacklight) {
     probe.result[0] = mock;
     complete(probe);
     refreshView();
+    layout(true);
+    expect(view.hdrEnabled && hit(265, 30) == HdrButton, "HDR button enabled and hit tested");
     expect(view.white == 25 && view.hdr == L"HDR on", "HDR restored without restart");
     mock.key = L"mock-B";
     expect(!probeMatches(screens, {mock}) && !probeMatches(screens, {}),
@@ -1394,6 +1959,12 @@ int check(bool overlay, bool verifyBacklight) {
     refreshView();
     expect(view.white == -1 && view.hdr == L"HDR off" && !unhealthy(screens[0]),
            "HDR off distinct from transient failure");
+    expect(view.hdrEnabled, "HDR capable display can switch back on");
+    for (auto mode : {Hdr::Unsupported, Hdr::Mirrored, Hdr::Unknown, Hdr::LegacyColor}) {
+        screens[0].hdr = mode;
+        activate(HdrButton);
+        expect(hdrPending.empty(), "unsupported HDR switch blocked");
+    }
     KillTimer(window, 11);
     recoveryStep = 0;
     screens.clear();
@@ -1425,6 +1996,12 @@ int check(bool overlay, bool verifyBacklight) {
                      abs(interpolate(inverseLevel(raw, mid), mid) - raw) <= 1;
         }
     expect(curve && interpolate(50, 35) == 35 && inverseLevel(-1, 35) == -1, "calibration curves");
+    expect(PopupStyle::blend(RGB(255, 255, 255), 0, 143) == RGB(112, 112, 112),
+           "menu follows panel shade");
+    expect(shellPanelHost(L"C:\\Windows\\System32\\ShellHost.exe") &&
+           shellPanelHost(L"ShellExperienceHost.exe") && shellPanelHost(L"WIDGETS.EXE") &&
+           !shellPanelHost(L"msedgewebview2.exe") && !shellPanelHost(L"otherWidgets.exe") &&
+           !shellSurface(window), "recognize notification and Widgets hosts without generic app windows");
     Worker pending;
     pending.submit({1, L"test", Light, 5});
     pending.cancel(2);
@@ -1475,6 +2052,42 @@ int check(bool overlay, bool verifyBacklight) {
     levels.clear();
     loadLimits(screens[1]);
     expect(levels[screens[1].key] == 37, "per-display shade round trip");
+    {
+        auto &d = screens[1];
+        d.instance = L"internal";
+        setFollow(d, true);
+        d.follow = false;
+        loadLimits(d);
+        d.windowsLevel = 38;
+        expect(follows(d) && shadeFor(d) == 62 && levels[d.key] == 37 && !follows(screens[0]),
+               "Windows follow persists per panel and preserves manual dim");
+        d.dimOffset = -12;
+        expect(shadeFor(d) == 50, "negative offset brightens without hardware change");
+        d.dimOffset = 75;
+        expect(shadeFor(d) == 75, "offset remains bounded");
+        WritePrivateProfileString(d.key.c_str(), L"DimOffset", L"-12", ini.c_str());
+        loadLimits(d);
+        expect(d.dimOffset == -12, "signed offset round trip");
+        WritePrivateProfileString(d.key.c_str(), L"DimOffset", L"0", ini.c_str());
+        d.dimOffset = 0;
+        d.windowsLevel = 0;
+        expect(shadeFor(d) == 75, "Windows follow respects visibility cap");
+        d.windowsLevel = 100;
+        expect(shadeFor(d) == 0, "full Windows brightness clears extra dim");
+        d.windowsLevel = -1;
+        expect(shadeFor(d) == 37, "missing reading falls back to manual dim");
+        d.windowsLevel = 38;
+        d.clone = true;
+        expect(shadeFor(d) == 37, "mirrored display excluded");
+        d.clone = false;
+        paused = levels;
+        expect(shadeFor(d) == 0, "pause overrides Windows follow");
+        paused.clear();
+        setFollow(d, false);
+        loadLimits(d);
+        expect(!d.follow && shadeFor(d) == 37, "manual dim restored on leaving Windows follow");
+        d.instance.clear();
+    }
     levels.clear();
     paused = {{screens[0].key, 5}, {screens[1].key, 0}};
     WritePrivateProfileString(L"Hotkeys", L"Target5", screens[0].key.c_str(), ini.c_str());
@@ -1487,6 +2100,18 @@ int check(bool overlay, bool verifyBacklight) {
     step(Shade, -5);
     expect(paused.empty() && levels.size() == 2 && levels[screens[0].key] == 0,
            "shade step restores paused peers");
+    KillTimer(window, 8);
+    levels.clear();
+
+    // No hardware or visible shade on the synthetic selected display.
+    paused = {{screens[0].key, 12}, {screens[1].key, 0}, {L"disconnected", 37}};
+    selected = 0;
+    view.linked = false;
+    screens[0].identified = false;
+    WritePrivateProfileString(screens[0].key.c_str(), L"Shade0", L"0", ini.c_str());
+    preset(0);
+    expect(paused.empty() && levels.contains(screens[1].key) && levels[L"disconnected"] == 37,
+           "preset resumes paused peers and preserves disconnected shades");
     KillTimer(window, 8);
     levels.clear();
 
@@ -1542,6 +2167,40 @@ int check(bool overlay, bool verifyBacklight) {
         } else
             Sleep(10);
     }
+    for (auto &d : screens) {
+        if (d.instance.empty())
+            continue;
+        Job sample{3, {}};
+        sample.sample = true;
+        sample.result.resize(1);
+        sample.result[0].key = d.key;
+        reader.submit(std::move(sample));
+        auto end = GetTickCount64() + 5000;
+        bool matched = false;
+        while (!matched && GetTickCount64() < end) {
+            for (auto &j : reader.take())
+                if (j.sample && j.result.size() == 1) {
+                    auto &n = j.result.front();
+                    n.follow = true;
+                    matched = n.instance == d.instance && n.windowsLevel >= 0 && n.windowsLevel <= 100;
+                    out << "Windows brightness=" << n.windowsLevel << " mapped dim=" << shadeFor(n) << "\n";
+                }
+            Sleep(10);
+        }
+        expect(matched, "read-only Windows follow worker matches built-in panel");
+    }
+    // Ignore the posted notification and drain explicitly, just like the timer fallback.
+    Job missed{3, {}};
+    missed.probe = true;
+    reader.submit(std::move(missed));
+    bool recovered = false;
+    auto limit = GetTickCount64() + 5000;
+    while (!recovered && GetTickCount64() < limit) {
+        for (auto &j : reader.take())
+            recovered |= j.generation == 3 && j.probe;
+        Sleep(10);
+    }
+    expect(recovered && reader.take().empty(), "missed worker wakeup drains once");
     reader.stop();
     expect(delivered, "worker cancel, rescan, completion and stop");
     auto live = displays();
@@ -1562,13 +2221,129 @@ int check(bool overlay, bool verifyBacklight) {
     }
     updateTheme();
     refreshView();
+    layout(false);
+    expect(!boxes[WhiteLevel].w && hit(25, 216) == Shade && height == 410, "SDR row collapses on SDR panel");
+    for (bool light : {false, true}) {
+        PopupStyle style;
+        HMENU root = CreatePopupMenu();
+        AppendMenu(root, MF_STRING | MF_CHECKED, 1, L"Appearance");
+        style.prepare(root, {}, light);
+        MEASUREITEMSTRUCT m{ODT_MENU};
+        m.itemData = 1;
+        bool ok = style.items.empty() || style.measure(&m);
+        if (!style.items.empty() && ok) {
+            Bitmap bmp(m.itemWidth, m.itemHeight);
+            Graphics g(&bmp);
+            auto target = g.GetHDC();
+            DRAWITEMSTRUCT d{ODT_MENU};
+            d.hDC = target;
+            d.itemData = 1;
+            d.itemState = ODS_CHECKED;
+            d.rcItem = {0, 0, LONG(m.itemWidth), LONG(m.itemHeight)};
+            ok = style.draw(&d) && GetPixel(target, 0, 0) == style.bg;
+            g.ReleaseHDC(target);
+        }
+        DestroyMenu(root);
+        expect(ok, light ? "light dropdown" : "dark dropdown");
+    }
+    bool valid = true;
+    for (hidden = 0; hidden < (1 << Parts); ++hidden)
+        for (bool available : {false, true}) {
+            layout(available);
+            valid &= (boxes[Menu].w || !shown(Dots)) &&
+                     std::any_of(boxes + 1, boxes + Count, [](Box b) { return b.w > 0; }) &&
+                     bool(boxes[WhiteLevel].w) == (available && shown(PaperWhite));
+            for (int i = 1; i < Count; ++i) {
+                auto b = boxes[i];
+                if (b.w)
+                    valid &= b.y >= 0 && b.y + b.h <= height && hit(b.x + b.w / 2, b.y + b.h / 2) == i;
+            }
+        }
+    expect(valid, "all 16384 appearance and SDR layouts have reachable visible controls");
+    hidden = slimMask | (1 << Selector) | (1 << Dots) | (1 << SliderTitles) | (1 << Backlight);
+    layout(false);
+    layout(false, false, true);
+    expect(hit(40, 68) == LessDim && hit(150, 68) == ResetOffset && hit(320, 68) == MoreDim,
+           "inline offset editor hit targets");
+    layout(false);
+    expect(height == 73 && hit(120, 30) == Shade && sliderValue(246, 75) == 75,
+           "title-free single shade slider mapping");
+    {
+        Bitmap compactTest(width, height);
+        Graphics g(&compactTest);
+        View demo{};
+        demo.shade = 65;
+        render(g, demo, 1, true);
+        Color corner;
+        compactTest.GetPixel(0, 0, &corner);
+        expect(corner.GetAlpha() == 0, "DWM material remains visible behind compact slider");
+        render(g, demo, 1, false);
+        compactTest.GetPixel(0, 0, &corner);
+        expect(corner.GetAlpha() == 255, "opaque fallback when transparency disabled");
+    }
+    expect(backdropType(autoMaterial, true, false) == 3 && backdropType(autoMaterial, false, false) == 1 &&
+           backdropType(autoMaterial, true, true) == 1 && backdropType(0, true, true) == 3 &&
+           backdropType(1, true, false) == 2 && backdropType(2, true, false) == 1,
+           "Auto follows system effects and power saver, preserves manual modes");
+    material = 2;
+    updateBackdrop();
+    expect(!useBackdrop, "solid backdrop explicitly disables DWM glass");
+    for (int choice : {autoMaterial, 1, 0}) {
+        material = choice;
+        updateBackdrop();
+        out << (choice == autoMaterial ? "Auto" : choice ? "Mica" : "Flyout") << (useBackdrop ? " DWM accepted" : " solid fallback") << '\n';
+    }
+    hidden = slimMask | (1 << Selector) | (1 << Dots);
+    layout(false);
+    expect(!boxes[Menu].w && boxes[Brightness].y == 12 && hit(315, 30) == Brightness,
+           "hidden dots remove header and hit target");
+    {
+        Bitmap sample(16, 16);
+        {
+            Graphics g(&sample);
+            g.Clear(Color(255, 255, 255));
+            g.ScaleTransform(.5f, .5f);
+            shadePanel(g, 16, 16, RGB(0, 0, 0), 143);
+        }
+        Color pixel;
+        sample.GetPixel(15, 15, &pixel);
+        expect(pixel.GetRed() == 112 && pixel.GetGreen() == 112 && pixel.GetBlue() == 112,
+               "popup matches 56 percent shade across scaled surface");
+    }
+    hidden = slimMask;
+    layout(false);
+    expect(!boxes[HdrButton].w && !boxes[Link].w && height == 235 && hit(316, 30) == Menu,
+           "slim mode keeps menu and removes hidden targets");
+    hidden = 0;
+    arrange();
     Bitmap bmp(width, height);
     {
         Graphics g(&bmp);
         render(g, view, 1);
     }
     CLSID png{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e}};
+    view.about = true;
+    arrange();
+    Bitmap credits(width, height);
+    {
+        Graphics g(&credits);
+        render(g, view, 1);
+    }
+    expect(hit(120, 320) == AboutBack && hit(50, 180) == None &&
+           credits.Save(L"Dimmer-about.png", &png, nullptr) == Ok, "About credits and isolated back control");
+    view.about = false;
+    arrange();
     expect(bmp.Save(L"Dimmer-panel.png", &png, nullptr) == Ok, "render production panel");
+    hidden = slimMask;
+    layout(false);
+    Bitmap compact(width, height);
+    {
+        Graphics g(&compact);
+        render(g, view, 1);
+    }
+    expect(compact.Save(L"Dimmer-slim.png", &png, nullptr) == Ok, "render slim mode");
+    hidden = 0;
+    arrange();
     Bitmap alternate(width, height);
     {
         Graphics g(&alternate);
@@ -1585,6 +2360,36 @@ int check(bool overlay, bool verifyBacklight) {
         RECT rect{};
         expect(SUCCEEDED(Shell_NotifyIconGetRect(&id, &rect)), "Explorer icon rectangle");
         auto foreground = GetForegroundWindow();
+        auto recordFocus = [&](const char *stage) {
+            HWND current = GetForegroundWindow();
+            DWORD pid{};
+            GetWindowThreadProcessId(current, &pid);
+            out << stage << " foreground=" << (current == foreground ? "original" :
+                current == window ? "panel" : !current ? "none" :
+                pid == GetCurrentProcessId() ? "own window" : "external") << "\n";
+        };
+        // Exercise a visible but off-screen, non-activating panel. No simulated system input.
+        SetWindowPos(window, nullptr, -30000, -30000, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        recordFocus("show");
+        RECT popup{};
+        GetWindowRect(window, &popup);
+        outsidePress({popup.left + 3, popup.top + 3});
+        expect(mouseListening && IsWindowVisible(window), "inside click keeps panel open");
+        menuOpen = true;
+        outsidePress({rect.left, rect.top});
+        menuOpen = false;
+        expect(IsWindowVisible(window), "menu interaction keeps panel open");
+        dragging = Shade;
+        outsidePress({rect.left, rect.top});
+        dragging = None;
+        expect(IsWindowVisible(window), "slider drag keeps panel open");
+        outsidePress({rect.left, rect.top});
+        expect(!IsWindowVisible(window) && !mouseListening, "taskbar click dismisses without activation");
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        outsidePress({popup.right + 1, popup.bottom + 1});
+        expect(!IsWindowVisible(window), "outside desktop click dismisses");
+        recordFocus("dismiss");
         HWND primaryBar = FindWindow(L"Shell_TrayWnd", nullptr);
         RECT bounds{};
         GetWindowRect(primaryBar, &bounds);
@@ -1592,6 +2397,7 @@ int check(bool overlay, bool verifyBacklight) {
         HWND beforeHit = GetAncestor(WindowFromPoint(center), GA_ROOT);
         adjust(Shade, 2, true);
         DwmFlush();
+        recordFocus("shade");
         expect(shades.windows.size() == screens.size(), "one shade per screen");
         for (auto &d : screens) {
             HWND h = shades.windows[d.key];
@@ -1606,6 +2412,19 @@ int check(bool overlay, bool verifyBacklight) {
                    "full monitor and passive styles");
         }
         expect(!taskbars().empty() && !shades.behindBar(), "shade above taskbar");
+        if (!screens.empty()) {
+            // Simulate a new topmost flyout without opening personal notifications.
+            HWND panel = Shades::create();
+            auto r = screens.front().bounds;
+            bool ready = panel && SetLayeredWindowAttributes(panel, 0, 0, LWA_ALPHA) &&
+                SetWindowPos(panel, HWND_TOPMOST, r.left + 4, r.top + 4, 100, 100,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            expect(ready && shades.behindSurface(panel), "detect overlapping topmost sidebar");
+            shades.raise(window);
+            expect(ready && !shades.behindSurface(panel), "recover sidebar without activating shade");
+            if (panel)
+                DestroyWindow(panel);
+        }
         if (auto bar = FindWindow(L"Shell_TrayWnd", nullptr)) {
             if (beforeHit == bar)
                 expect(GetAncestor(WindowFromPoint(center), GA_ROOT) == bar,
@@ -1616,9 +2435,24 @@ int check(bool overlay, bool verifyBacklight) {
             for (auto &[key, layer] : shades.windows)
                 SetWindowPos(layer, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             expect(shades.behindBar(), "reproduced taskbar above shade");
-            SendMessage(window, WM_TIMER, 3, 0);
-            expect(!shades.behindBar(), "recovered taskbar coverage");
+            menuOpen = true;
+            shellEvent(nullptr, EVENT_OBJECT_SHOW, bar, OBJID_WINDOW, 0, 0, 0);
+            expect(deferredRepair && shades.behindBar(), "defer shell recovery during menu tracking");
+            finishMenu();
+            expect(leadingRepair && !deferredRepair, "closing menu schedules deferred repair");
+            auto until = GetTickCount64() + 500;
+            MSG timer{};
+            while (leadingRepair && GetTickCount64() < until) {
+                shellEvent(nullptr, EVENT_OBJECT_REORDER, bar, OBJID_WINDOW, 0, 0, 0);
+                if (PeekMessage(&timer, window, WM_TIMER, WM_TIMER, PM_REMOVE))
+                    DispatchMessage(&timer);
+                Sleep(5);
+            }
+            expect(!leadingRepair && !shades.behindBar(), "event burst preserves first taskbar recovery");
+            KillTimer(window, 15);
+            KillTimer(window, 18);
         }
+        recordFocus("recover");
         expect(foreground == GetForegroundWindow(), "foreground preserved");
         includeBar = false;
         apply();
@@ -1676,6 +2510,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     auto args = command.c_str();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     bool testing = command.starts_with(L"--check");
+    selfTest = testing;
     if (!testing) {
         HANDLE singleton = CreateMutex(nullptr, FALSE, L"Local\\Canopy.Dimmer.Native");
         if (!singleton || GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1720,6 +2555,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                                   WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         auto shell = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, nullptr, shellEvent, 0, 0,
                                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        auto uncloaked = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
+                                         shellEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        hookFallback = !fg || !shell || !uncloaked;
+        if (hookFallback)
+            displayEvent("shell-hook-fallback");
         bindKeys();
         worker.start(window);
         SetTimer(window, 10, 15000, nullptr);
@@ -1731,6 +2571,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         while (GetMessage(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
             DispatchMessage(&msg);
+            if (worker.needsDrain())
+                for (auto &job : worker.take())
+                    complete(job);
         }
         result = int(msg.wParam);
         stopWheel();
@@ -1738,15 +2581,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             UnhookWinEvent(fg);
         if (shell)
             UnhookWinEvent(shell);
+        if (uncloaked)
+            UnhookWinEvent(uncloaked);
         WTSUnRegisterSessionNotification(window);
         for (int i = 1; i <= 5; i++)
             UnregisterHotKey(window, i);
+        releaseEffect();
         shades.clear();
         ShowWindow(window, SW_HIDE);
         Shell_NotifyIcon(NIM_DELETE, &tray);
         persist();
         worker.stop();
     }
+    desktopEffect.shutdown();
     DestroyWindow(window);
     DestroyIcon(tray.hIcon);
     GdiplusShutdown(token);
