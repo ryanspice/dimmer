@@ -1,5 +1,7 @@
 # Dimmer
 
+[Dimmer Native preview](native/README.md) is the standalone C++ tray app with hardware brightness, software dimming and automation. The instructions below cover the original WinUI build.
+
 [![Windows build](https://github.com/ryanspice/dimmer/actions/workflows/build.yml/badge.svg)](https://github.com/ryanspice/dimmer/actions/workflows/build.yml)
 [![Source version](https://img.shields.io/badge/source%20version-0.1.0-blue)](#build-and-run)
 

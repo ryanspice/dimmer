@@ -1,0 +1,430 @@
+#pragma once
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <highlevelmonitorconfigurationapi.h>
+#include <lowlevelmonitorconfigurationapi.h>
+#include <memory>
+#include <mutex>
+#include <physicalmonitorenumerationapi.h>
+#include <string>
+#include <thread>
+#include <vector>
+#include <wbemidl.h>
+#include <wrl/client.h>
+
+using Microsoft::WRL::ComPtr;
+using std::vector;
+using std::wstring;
+constexpr UINT hardwareDone = WM_APP + 3;
+enum Channel { Light, Contrast, Sdr, Raw };
+struct Range {
+    DWORD low{}, high{};
+    int value = -1;
+    BYTE vcp{};
+    DWORD error{};
+    int percent(DWORD n) const {
+        if (high <= low || n < low || n > high)
+            return -1;
+        return int((100ULL * (n - low) + (high - low) / 2) / (high - low));
+    }
+    DWORD raw(int n) const { return low + (1ULL * (high - low) * std::clamp(n, 0, 100) + 50) / 100; }
+};
+enum class Hdr { Unknown, Unsupported, Off, Active, Mirrored };
+struct Display {
+    HMONITOR monitor{};
+    RECT bounds{}, work{};
+    wstring key, name, instance;
+    Range range[3];
+    bool clone{}, identified{};
+    Hdr hdr = Hdr::Unknown;
+    unsigned order{};
+    int feature{}, featureMax = 100;
+    int floor = 0, ceiling = 100, midpoint = 50;
+};
+
+inline BOOL CALLBACK collect(HMONITOR h, HDC, LPRECT, LPARAM data) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfo(h, &info))
+        return TRUE;
+    Display d{h, info.rcMonitor, info.rcWork, info.szDevice, info.szDevice};
+    unsigned count = 0;
+    for (DWORD index = 0;; ++index) {
+        DISPLAY_DEVICEW device{sizeof(device)};
+        if (!EnumDisplayDevices(info.szDevice, index, &device, EDD_GET_DEVICE_INTERFACE_NAME))
+            break;
+        if (!(device.StateFlags & DISPLAY_DEVICE_ACTIVE))
+            continue;
+        if (++count > 1)
+            break;
+        if (*device.DeviceString)
+            d.name = device.DeviceString;
+        wstring id = device.DeviceID;
+        // Translate the monitor interface path into the matching WMI instance prefix.
+        if (id.starts_with(L"\\\\?\\DISPLAY#") && id.find(L"#{") != wstring::npos) {
+            d.key = id.substr(4, id.find(L"#{") - 4);
+            std::replace(d.key.begin(), d.key.end(), L'#', L'\\');
+        }
+    }
+    d.clone = count > 1;
+    d.identified = count > 0 && d.key != info.szDevice;
+    reinterpret_cast<vector<Display> *>(data)->push_back(d);
+    return TRUE;
+}
+inline vector<Display> displays() {
+    vector<Display> result;
+    EnumDisplayMonitors(nullptr, nullptr, collect, reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+struct Bstr {
+    BSTR s;
+    explicit Bstr(const wchar_t *text) : s(SysAllocString(text)) {}
+    ~Bstr() { SysFreeString(s); }
+    operator BSTR() const { return s; }
+    Bstr(const Bstr &) = delete;
+};
+struct Wmi {
+    ComPtr<IWbemServices> service;
+    Wmi() {
+        ComPtr<IWbemLocator> locator;
+        if (FAILED(
+                CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&locator))) ||
+            FAILED(locator->ConnectServer(Bstr(L"ROOT\\WMI"), nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                                          &service)))
+            return;
+        if (FAILED(CoSetProxyBlanket(service.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                                     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr,
+                                     EOAC_NONE)))
+            service.Reset();
+    }
+    void read(vector<Display> &list) {
+        ComPtr<IEnumWbemClassObject> query;
+        if (!service || FAILED(service->ExecQuery(
+                            Bstr(L"WQL"), Bstr(L"SELECT * FROM WmiMonitorBrightness WHERE Active=TRUE"),
+                            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &query)))
+            return;
+        for (;;) {
+            ULONG count = 0;
+            ComPtr<IWbemClassObject> row;
+            if (query->Next(1500, 1, row.GetAddressOf(), &count) != S_OK || !count)
+                break;
+            VARIANT id{}, level{};
+            if (SUCCEEDED(row->Get(L"InstanceName", 0, &id, nullptr, nullptr)) && id.vt == VT_BSTR &&
+                SUCCEEDED(row->Get(L"CurrentBrightness", 0, &level, nullptr, nullptr)) &&
+                level.vt == VT_UI1) {
+                for (auto &d : list) {
+                    auto prefix = d.key + L"_";
+                    if (d.clone || _wcsnicmp(id.bstrVal, prefix.c_str(), prefix.size()))
+                        continue;
+                    d.instance = id.bstrVal;
+                    d.range[Light] = {0, 100, level.bVal};
+                    d.name = L"Built-in display";
+                }
+            }
+            VariantClear(&id);
+            VariantClear(&level);
+        }
+    }
+    bool set(const wstring &instance, int value) {
+        if (!service)
+            return false;
+        ComPtr<IWbemClassObject> cls, signature, args, result;
+        Bstr method(L"WmiSetBrightness");
+        if (FAILED(service->GetObject(Bstr(L"WmiMonitorBrightnessMethods"), 0, nullptr, &cls, nullptr)) ||
+            FAILED(cls->GetMethod(method, 0, &signature, nullptr)) ||
+            FAILED(signature->SpawnInstance(0, &args)))
+            return false;
+        VARIANT timeout{}, level{};
+        timeout.vt = VT_I4;
+        timeout.lVal = 0;
+        level.vt = VT_UI1;
+        level.bVal = BYTE(value);
+        if (FAILED(args->Put(L"Timeout", 0, &timeout, 0)) || FAILED(args->Put(L"Brightness", 0, &level, 0)))
+            return false;
+        wstring path = L"WmiMonitorBrightnessMethods.InstanceName=\"";
+        for (auto c : instance) {
+            if (c == L'\\' || c == L'"')
+                path += L'\\';
+            path += c;
+        }
+        path += L'"';
+        // Providers differ on ReturnValue (Boolean on the Book). Verify by reading the panel back.
+        return SUCCEEDED(
+            service->ExecMethod(Bstr(path.c_str()), method, 0, nullptr, args.Get(), &result, nullptr));
+    }
+};
+
+struct Physical {
+    PHYSICAL_MONITOR item{};
+    bool acquired = false;
+    DWORD failure{};
+    explicit Physical(HMONITOR monitor) {
+        DWORD count{};
+        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count))
+            failure = GetLastError();
+        else if (count != 1)
+            failure = ERROR_NOT_SUPPORTED;
+        else if (GetPhysicalMonitorsFromHMONITOR(monitor, 1, &item))
+            acquired = true;
+        else
+            failure = GetLastError();
+    }
+    ~Physical() {
+        if (acquired)
+            DestroyPhysicalMonitor(item.hPhysicalMonitor);
+    }
+    Physical(const Physical &) = delete;
+    Range read(Channel c) {
+        Range r;
+        DWORD n{};
+        auto get = c == Light ? GetMonitorBrightness : GetMonitorContrast;
+        if (acquired && get(item.hPhysicalMonitor, &r.low, &n, &r.high))
+            r.value = r.percent(n);
+        if (acquired && r.value < 0) {
+            r.low = 0;
+            r.vcp = c == Light ? 0x10 : 0x12;
+            if (GetVCPFeatureAndVCPFeatureReply(item.hPhysicalMonitor, r.vcp, nullptr, &n, &r.high))
+                r.value = r.percent(n);
+        }
+        if (r.value < 0)
+            r.error = acquired ? GetLastError() : failure;
+        return r;
+    }
+};
+// Read the active target each time. Never test HDR support by writing a level.
+inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigned> *active = nullptr,
+                    unsigned generation = 0) {
+    display.hdr = display.clone ? Hdr::Mirrored : Hdr::Unknown;
+    if (display.clone)
+        return -1;
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof info;
+    if (!GetMonitorInfo(display.monitor, &info))
+        return -1;
+    UINT32 n{}, m{};
+    vector<DISPLAYCONFIG_PATH_INFO> paths;
+    vector<DISPLAYCONFIG_MODE_INFO> modes;
+    for (int attempt = 0;; ++attempt) {
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &m) != ERROR_SUCCESS || !n)
+            return -1;
+        paths.resize(n);
+        modes.resize(m);
+        LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, paths.data(), &m, modes.data(), nullptr);
+        if (result == ERROR_SUCCESS)
+            break;
+        if (result != ERROR_INSUFFICIENT_BUFFER || attempt >= 2)
+            return -1;
+    }
+    for (UINT32 i = 0; i < n; ++i) {
+        auto &src = paths[i].sourceInfo;
+        auto &dst = paths[i].targetInfo;
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, src.adapterId, src.id};
+        if (DisplayConfigGetDeviceInfo(&name.header) || _wcsicmp(name.viewGdiDeviceName, info.szDevice))
+            continue;
+        // A recycled GDI display name must never redirect a write to another target.
+        DISPLAYCONFIG_TARGET_DEVICE_NAME monitorName{};
+        monitorName.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof monitorName, dst.adapterId,
+                              dst.id};
+        if (DisplayConfigGetDeviceInfo(&monitorName.header))
+            return -1;
+        wstring key = monitorName.monitorDevicePath;
+        if (!key.starts_with(L"\\\\?\\") || key.find(L"#{") == wstring::npos)
+            return -1;
+        key = key.substr(4, key.find(L"#{") - 4);
+        std::replace(key.begin(), key.end(), L'#', L'\\');
+        if (_wcsicmp(key.c_str(), display.key.c_str()))
+            continue;
+        // GET_ADVANCED_COLOR_INFO_2, also build with SDKs predating the declaration.
+        struct Mode {
+            DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+            UINT32 flags, encoding, bits, active;
+        } mode{};
+        mode.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(15), sizeof mode, dst.adapterId, dst.id};
+        if (DisplayConfigGetDeviceInfo(&mode.header))
+            return -1;
+        display.hdr = mode.active == 2 ? Hdr::Active : (mode.flags & 16) ? Hdr::Off : Hdr::Unsupported;
+        if (display.hdr != Hdr::Active)
+            return -1;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL read{};
+        read.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof read, dst.adapterId, dst.id};
+        if (DisplayConfigGetDeviceInfo(&read.header))
+            return -1;
+        if (target >= 0) {
+            // Undocumented SET_SDR_WHITE_LEVEL packet used by Twinkle Tray 1.17.2.
+            struct White {
+                DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+                UINT32 level;
+                BYTE commit;
+            } change{};
+            change.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(0xffffffeeu), sizeof change,
+                             dst.adapterId, dst.id};
+            change.level = 1000 + 50 * std::clamp(target, 0, 100);
+            change.commit = 1;
+            if ((active && active->load() != generation) || DisplayConfigSetDeviceInfo(&change.header) ||
+                DisplayConfigGetDeviceInfo(&read.header))
+                return -1;
+        }
+        return Range{1000, 6000}.percent(read.SDRWhiteLevel);
+    }
+    return -1;
+}
+inline vector<Display> scan(Wmi &wmi) {
+    auto list = displays();
+    wmi.read(list);
+    for (auto &d : list)
+        if (d.identified && d.instance.empty() && !d.clone) {
+            Physical p(d.monitor);
+            d.range[Light] = p.read(Light);
+            d.range[Contrast] = p.read(Contrast);
+        }
+    for (auto &d : list)
+        d.range[Sdr].value = sdrLevel(d);
+    return list;
+}
+struct Job {
+    unsigned generation;
+    wstring key; // empty requests a fresh inventory
+    Channel channel = Light;
+    int target{};
+    unsigned serial{};
+    vector<Display> result;
+    int actual = -1;
+    BYTE code{};
+    Range cached{};
+    wstring instance;
+    unsigned ticket{};
+    bool probe{};
+};
+inline int change(Wmi &wmi, const Job &job, const std::atomic<unsigned> *active = nullptr) {
+    auto cancelled = [&] { return active && active->load() != job.generation; };
+    if (cancelled())
+        return -1;
+    // Resolve again before a write. A recycled HMONITOR can belong to another device.
+    auto list = displays();
+    for (auto &d : list)
+        if (d.key == job.key && d.identified && !d.clone) {
+            if (cancelled())
+                return -1;
+            if (job.channel == Sdr)
+                return sdrLevel(d, job.target, active, job.generation);
+            if (!job.instance.empty()) {
+                d.instance = job.instance;
+                if (job.channel != Light || cancelled() || !wmi.set(d.instance, job.target))
+                    return -1;
+                d.range[Light].value = -1;
+                wmi.read(list);
+                return d.range[Light].value;
+            }
+            Physical p(d.monitor);
+            if (job.channel == Raw) {
+                auto h = p.item.hPhysicalMonitor;
+                if (!p.acquired || cancelled() || !SetVCPFeature(h, job.code, job.target))
+                    return -1;
+                DWORD current{}, maxValue{};
+                return GetVCPFeatureAndVCPFeatureReply(h, job.code, nullptr, &current, &maxValue)
+                           ? int(current)
+                           : -1;
+            }
+            if (!p.acquired)
+                return -1;
+            Range r = job.cached.value >= 0 ? job.cached : p.read(job.channel);
+            if (r.value < 0)
+                return -1;
+            auto set = job.channel == Light ? SetMonitorBrightness : SetMonitorContrast;
+            if (cancelled() || !(r.vcp ? SetVCPFeature(p.item.hPhysicalMonitor, r.vcp, r.raw(job.target))
+                                       : set(p.item.hPhysicalMonitor, r.raw(job.target))))
+                return -1;
+            return p.read(job.channel).value;
+        }
+    return -1;
+}
+
+// Serialize monitor I/O off the window thread. Coalesce pending slider updates.
+class Worker {
+    std::deque<Job> jobs, finished;
+    std::atomic<unsigned> active{};
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool stopping = false;
+    std::thread thread;
+
+  public:
+    void start(HWND hwnd) {
+        thread = std::thread([this, hwnd] {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            {
+                Wmi wmi;
+                for (;;) {
+                    std::unique_lock lock(mutex);
+                    ready.wait(lock, [&] { return stopping || !jobs.empty(); });
+                    if (stopping)
+                        break;
+                    Job job = std::move(jobs.front());
+                    jobs.pop_front();
+                    lock.unlock();
+                    if (job.probe) {
+                        job.result = displays();
+                        for (auto &d : job.result)
+                            d.range[Sdr].value = sdrLevel(d);
+                    } else if (job.key.empty())
+                        job.result = scan(wmi);
+                    else
+                        job.actual = change(wmi, job, &active);
+                    lock.lock();
+                    if (!stopping && job.generation == active) {
+                        auto submitted = job.generation;
+                        finished.push_back(std::move(job));
+                        lock.unlock();
+                        // Keep ownership until the UI drains the queue, even under message pressure.
+                        while (active == submitted && !PostMessage(hwnd, hardwareDone, 0, 0)) {
+                            if (GetLastError() != ERROR_NOT_ENOUGH_QUOTA)
+                                break;
+                            Sleep(10);
+                        }
+                    }
+                }
+            }
+            if (SUCCEEDED(hr))
+                CoUninitialize();
+        });
+    }
+    std::deque<Job> take() {
+        std::lock_guard lock(mutex);
+        std::deque<Job> batch;
+        batch.swap(finished);
+        return batch;
+    }
+    void cancel(unsigned generation) {
+        std::lock_guard lock(mutex);
+        active = generation;
+        jobs.clear();
+        finished.clear();
+    }
+    void submit(Job job) {
+        std::lock_guard lock(mutex);
+        active = job.generation;
+        std::erase_if(jobs, [&](auto &j) {
+            return j.generation != job.generation ||
+                   (!j.ticket && j.key == job.key && j.channel == job.channel && j.code == job.code);
+        });
+        jobs.push_back(std::move(job));
+        ready.notify_one();
+    }
+    void stop() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+            ++active;
+            jobs.clear();
+        }
+        ready.notify_one();
+        if (thread.joinable())
+            thread.join();
+    }
+};

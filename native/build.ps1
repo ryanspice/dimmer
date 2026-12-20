@@ -1,0 +1,18 @@
+param([string]$Compiler = 'clang++.exe', [string]$OutputDirectory)
+$ErrorActionPreference = 'Stop'
+$out = Join-Path $PSScriptRoot '..\bin\native'
+if ($OutputDirectory) { $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory) }
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+if ($Compiler -eq 'clang++.exe' -and !(Get-Command $Compiler -ErrorAction SilentlyContinue)) {
+    $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (!$vs) { throw 'Install MSVC x64 or supply LLVM MinGW clang++' }
+    # Do not let cmd.exe expand environment references embedded in build paths.
+    if (("$vs$PSScriptRoot$out") -match '[%!"\r\n]') { throw 'Unsupported character in MSVC build path' }
+    $env:VSCMD_SKIP_SENDTELEMETRY = '1'
+    $compile = 'call "{0}\VC\Auxiliary\Build\vcvars64.bat" && cl /nologo /std:c++20 /O2 /GS /guard:cf /EHsc /MT /utf-8 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 "{1}\main.cpp" /Fo"{2}\main.obj" /Fe"{2}\DimmerNative.exe" /link /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /SUBSYSTEM:WINDOWS user32.lib shlwapi.lib advapi32.lib gdiplus.lib gdi32.lib shell32.lib shcore.lib dwmapi.lib dxva2.lib ole32.lib oleaut32.lib wbemuuid.lib wtsapi32.lib uuid.lib' -f $vs,$PSScriptRoot,$out
+    & "$env:SystemRoot\System32\cmd.exe" /d /v:off /c $compile
+} else {
+& $Compiler -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DNOMINMAX -municode -mwindows -static -s "$PSScriptRoot\main.cpp" -o "$out\DimmerNative.exe" -lgdiplus -lgdi32 -lshell32 -lshcore -ldwmapi -ldxva2 -lole32 -loleaut32 -lwbemuuid -lwtsapi32 -luuid -ladvapi32 -lshlwapi
+}
+if ($LASTEXITCODE) { throw 'Native build failed' }
+Get-Item "$out\DimmerNative.exe" | Select-Object FullName, Length

@@ -40,3 +40,6 @@ jobs:
           $file = 'bin/Release/net8.0-windows10.0.19041.0/win-x64/Dimmer.exe'
           if (!(Test-Path -LiteralPath $file)) { throw 'Windows build output missing' }
           Get-Item -LiteralPath $file | Select-Object Name, Length
+      - name: Build native tray app
+        shell: pwsh
+        run: ./native/build.ps1

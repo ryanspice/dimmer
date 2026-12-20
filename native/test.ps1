@@ -1,0 +1,32 @@
+[CmdletBinding()]
+param([switch]$Transparent, [string]$Binary = 'bin/native/DimmerNative.exe')
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$exe = (Resolve-Path (Join-Path $root $Binary)).Path
+$dir = New-Item -ItemType Directory (Join-Path $root ('.ai/evidence/native-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff')))
+$mode = if ($Transparent) { '--check-transparent' } else { '--check' }
+$cases = @(
+    @{ Args = $mode; Expected = 0 },
+    @{ Args = '--List'; Expected = 0 },
+    @{ Args = '--MonitorNum=0 --Set=0'; Expected = 2 },
+    @{ Args = '--All --Dim=76'; Expected = 2 },
+    @{ Args = '--MonitorID=X --VCP=256:0'; Expected = 2 },
+    @{ Args = '--Overlay --Panel'; Expected = 2 },
+    @{ Args = '--List --Panel'; Expected = 2 }
+)
+$i = 0
+foreach ($case in $cases) {
+    $out = Join-Path $dir "command-$i.txt"
+    $proc = Start-Process -FilePath $exe -WorkingDirectory $dir -WindowStyle Hidden -ArgumentList $case.Args -RedirectStandardOutput $out -PassThru
+    if (!$proc.WaitForExit(45000)) { throw "Test timed out. Inspect PID $($proc.Id) and $dir" }
+    $line = "$($case.Args) exit $($proc.ExitCode)"
+    Add-Content (Join-Path $dir 'commands.txt') $line
+    if ($proc.ExitCode -ne $case.Expected) { throw "$line. Inspect $dir" }
+    if ($i -eq 1 -and (Get-Item $out).Length -eq 0) { throw 'Empty display list' }
+    $i++
+}
+$results = Get-Content (Join-Path $dir 'Dimmer-check.txt')
+if ($results -match '^FAIL') { throw "Failed check in $dir" }
+Get-FileHash $exe,(Join-Path $PSScriptRoot '*.hpp'),(Join-Path $PSScriptRoot 'main.cpp') | Export-Csv (Join-Path $dir 'hashes.csv') -NoTypeInformation
+$results
+$dir.FullName
