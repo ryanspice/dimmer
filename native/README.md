@@ -4,7 +4,7 @@ A standalone x64 Windows tray utility. The native build runs independently of th
 
 ## Build and launch
 
-Build on Windows x64 with Visual Studio 2022 Build Tools (Desktop C++ and Windows SDK) or LLVM-MinGW. The script prefers LLVM-MinGW when available. Supply its clang++.exe path with -Compiler if needed.
+Build on Windows x64 with Visual Studio 2022 Build Tools (Desktop C++ and Windows SDK) or LLVM-MinGW. The script selects LLVM-MinGW only when clang++ reports an x64 MinGW target. Otherwise it uses MSVC. Supply its clang++.exe path with -Compiler if needed.
 
 ```powershell
 .\native\build.ps1
