@@ -17,11 +17,27 @@ $cases = @(
 $i = 0
 foreach ($case in $cases) {
     $out = Join-Path $dir "command-$i.txt"
-    $proc = Start-Process -FilePath $exe -WorkingDirectory $dir -WindowStyle Hidden -ArgumentList $case.Args -RedirectStandardOutput $out -PassThru
-    if (!$proc.WaitForExit(45000)) { throw "Test timed out. Inspect PID $($proc.Id) and $dir" }
-    $line = "$($case.Args) exit $($proc.ExitCode)"
+    # Start-Process -PassThru can lose ExitCode in Windows PowerShell 5.1.
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $exe
+    $info.WorkingDirectory = $dir.FullName
+    $info.Arguments = $case.Args
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $proc = [Diagnostics.Process]::Start($info)
+    try {
+        $output = $proc.StandardOutput.ReadToEndAsync()
+        if (!$proc.WaitForExit(45000)) { throw "Test timed out. Inspect PID $($proc.Id) and $dir" }
+        [IO.File]::WriteAllText($out, $output.GetAwaiter().GetResult())
+        $code = $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
+    $line = "$($case.Args) exit $code"
     Add-Content (Join-Path $dir 'commands.txt') $line
-    if ($proc.ExitCode -ne $case.Expected) { throw "$line. Inspect $dir" }
+    if ($code -ne $case.Expected) { throw "$line. Inspect $dir" }
     if ($i -eq 1 -and (Get-Item $out).Length -eq 0) { throw 'Empty display list' }
     $i++
 }
