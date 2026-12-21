@@ -1,4 +1,4 @@
-# Dimmer Native 1.0.0 for Windows
+# Dimmer Native 1.1.0 for Windows
 
 A standalone x64 Windows tray utility. The native build runs independently of the existing WinUI project. Use one dimming app at a time to avoid stacking shades. Exit other brightness schedulers before testing this one's schedule.
 
@@ -26,6 +26,10 @@ In the tray menu, enable **Include taskbar**, then **Dim system popups (single S
 
 The effect applies across the desktop, so Dimmer uses the regular click-through shade for multiple displays, cloned screens, HDR, unknown display modes, active zoom or an existing nonidentity full-screen color effect. Pause, Clear, session lock and normal exit release the effect if it still matches Dimmer’s last write. Uncheck **Dim system popups** to return to the regular shade. Screen captures may differ from physical output.
 
+## Install on Windows
+
+[Download the Windows x64 installer](https://github.com/ryanspice/dimmer/releases/download/v1.1.0/DimmerNative-1.1.0-x64-Setup.exe) or get the standalone executable and SHA-256 checksums from [the release](https://github.com/ryanspice/dimmer/releases/tag/v1.1.0). The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
+
 ## Build and launch
 
 Build on Windows x64 with Visual Studio 2022 Build Tools (Desktop C++ and Windows SDK) or LLVM-MinGW. The script selects LLVM-MinGW only when clang++ reports an x64 MinGW target. Otherwise it uses MSVC. Supply its clang++.exe path with -Compiler if needed.
@@ -35,7 +39,13 @@ Build on Windows x64 with Visual Studio 2022 Build Tools (Desktop C++ and Window
 .\bin\native\DimmerNative.exe
 ```
 
-Copy the resulting executable by itself. No installer or admin privileges are required. Launch with --tray to start hidden. Startup is opt-in through the tray menu. Extra dim is restored by display ID. A new configuration starts clear. Schedules and foreground profiles can change hardware levels automatically when enabled. Clear dimming resets saved shades. Pause is temporary.
+For a portable build, copy the resulting executable by itself. Launch with `--tray` to start hidden.
+
+For a per-user installer, install NSIS 3 and run `.\native\build-installer.ps1`. Supply `-MakeNSIS` with the compiler path if needed. Exit Dimmer before installing or upgrading. Run the setup executable in `bin\installer` and select **Start with Windows** to launch in the tray at sign-in. For unattended installation use `/S /STARTUP`. Silent setup leaves the app closed until you launch it or sign in.
+
+Setup installs to `%LOCALAPPDATA%\Programs\DimmerNative` and adds a Start menu shortcut. Right-click the tray icon to toggle **Start with Windows** later. Exit Dimmer and use Windows **Installed apps** to uninstall. Settings and logs are retained.
+
+Extra dim is restored by display ID. A new configuration starts clear. Schedules and foreground profiles can change hardware levels automatically when enabled. Clear dimming resets saved shades. Pause is temporary.
 
 ## Controls
 

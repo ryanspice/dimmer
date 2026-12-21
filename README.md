@@ -1,6 +1,6 @@
 # Dimmer
 
-[![Windows v1.0.0](https://img.shields.io/badge/Windows-v1.0.0-7454bc)](https://github.com/ryanspice/dimmer/tree/v1.0.0) · [All tags](https://github.com/ryanspice/dimmer/tags) · [Source ZIP](https://github.com/ryanspice/dimmer/archive/refs/tags/v1.0.0.zip)
+[![Windows v1.1.0](https://img.shields.io/badge/Windows-v1.1.0-7454bc)](https://github.com/ryanspice/dimmer/releases/tag/v1.1.0) · **[Download for Windows x64](https://github.com/ryanspice/dimmer/releases/download/v1.1.0/DimmerNative-1.1.0-x64-Setup.exe)** · [All tags](https://github.com/ryanspice/dimmer/tags) · [Source ZIP](https://github.com/ryanspice/dimmer/archive/refs/tags/v1.1.0.zip)
 
 I bought a Surface Book with a broken backlight. The Windows brightness slider moved. The screen stayed bright.
 
@@ -10,7 +10,9 @@ From the tray, adjust each monitor, toggle HDR where supported, or use **Extra d
 
 <img src="docs/screenshots/dark.png" width="260" alt="Dark mode with HDR"> <img src="docs/screenshots/light.png" width="260" alt="Light mode"> <img src="docs/screenshots/slim.png" width="260" alt="Slim mode">
 
-## Run it on Windows
+Exit Dimmer before upgrading. The installer is unsigned. Choose **Start with Windows** to keep it in the tray.
+
+## Build it on Windows
 
 ```powershell
 .\native\build.ps1
