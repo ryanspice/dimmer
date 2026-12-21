@@ -12,11 +12,13 @@ Dimming dim;
 std::vector<GtkWidget *> shades;
 GtkWidget *slider, *pauseButton, *panel;
 bool useLayer = false, check = false;
+double lastOpacity = -1.0;
 
 void clearWindows() {
     for (auto w : shades)
         gtk_widget_destroy(w);
     shades.clear();
+    lastOpacity = -1.0;
 }
 
 gboolean draw(GtkWidget *, cairo_t *cr, gpointer) {
@@ -28,8 +30,12 @@ gboolean draw(GtkWidget *, cairo_t *cr, gpointer) {
 
 void apply() {
     gtk_button_set_label(GTK_BUTTON(pauseButton), dim.paused ? "Resume" : "Pause");
+    double opacity = dim.opacity();
+    if (opacity == lastOpacity)
+        return;
+    lastOpacity = opacity;
     for (auto w : shades) {
-        if (!dim.opacity()) {
+        if (!opacity) {
             gtk_widget_hide(w);
             continue;
         }

@@ -9,6 +9,8 @@
     NSSlider *slider;
     NSMenuItem *pauseItem, *titles;
     NSTextField *caption;
+    double lastOpacity;
+    bool ordered;
 }
 @end
 
@@ -17,15 +19,24 @@
     caption.stringValue = [NSString stringWithFormat:titles.state == NSControlStateValueOn ?
         @"Extra dim  ·  %d%%" : @"%d%%", dim.level];
     pauseItem.title = dim.paused ? @"Resume" : @"Pause";
+    double opacity = dim.opacity();
+    bool visible = opacity > 0;
+    if (opacity == lastOpacity && visible == ordered)
+        return;
     for (NSWindow *w in shades) {
-        w.alphaValue = dim.opacity();
-        if (dim.opacity() > 0) [w orderFrontRegardless];
-        else [w orderOut:nil];
+        if (opacity != lastOpacity)
+            w.alphaValue = opacity;
+        if (visible && !ordered) [w orderFrontRegardless];
+        else if (!visible && ordered) [w orderOut:nil];
     }
+    lastOpacity = opacity;
+    ordered = visible;
 }
 - (void)rebuild {
     for (NSWindow *w in shades) [w orderOut:nil];
     shades = [NSMutableArray array];
+    lastOpacity = -1.0;
+    ordered = false;
     for (NSScreen *screen in NSScreen.screens) {
         NSWindow *w = [[NSWindow alloc] initWithContentRect:screen.frame
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];

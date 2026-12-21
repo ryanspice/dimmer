@@ -83,6 +83,9 @@ inline vector<Display> displays() {
     return result;
 }
 
+inline bool isCancelled(const std::atomic<unsigned> *active, unsigned generation) {
+    return active && active->load() != generation;
+}
 struct Bstr {
     BSTR s;
     explicit Bstr(const wchar_t *text) : s(SysAllocString(text)) {}
@@ -104,13 +107,19 @@ struct Wmi {
                                      EOAC_NONE)))
             service.Reset();
     }
-    void read(vector<Display> &list) {
+    void read(vector<Display> &list, const std::atomic<unsigned> *active = nullptr,
+              unsigned generation = 0) {
+        if (!service || isCancelled(active, generation))
+            return;
         ComPtr<IEnumWbemClassObject> query;
-        if (!service || FAILED(service->ExecQuery(
-                            Bstr(L"WQL"), Bstr(L"SELECT * FROM WmiMonitorBrightness WHERE Active=TRUE"),
-                            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &query)))
+        if (FAILED(service->ExecQuery(
+                Bstr(L"WQL"),
+                Bstr(L"SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness WHERE Active=TRUE"),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &query)))
             return;
         for (;;) {
+            if (isCancelled(active, generation))
+                break;
             ULONG count = 0;
             ComPtr<IWbemClassObject> row;
             if (query->Next(1500, 1, row.GetAddressOf(), &count) != S_OK || !count)
@@ -182,19 +191,21 @@ struct Physical {
             DestroyPhysicalMonitor(item.hPhysicalMonitor);
     }
     Physical(const Physical &) = delete;
-    Range read(Channel c) {
+    Range read(Channel c, const std::atomic<unsigned> *active = nullptr, unsigned generation = 0) {
         Range r;
+        if (isCancelled(active, generation))
+            return r;
         DWORD n{};
         auto get = c == Light ? GetMonitorBrightness : GetMonitorContrast;
         if (acquired && get(item.hPhysicalMonitor, &r.low, &n, &r.high))
             r.value = r.percent(n);
-        if (acquired && r.value < 0) {
+        if (acquired && r.value < 0 && !isCancelled(active, generation)) {
             r.low = 0;
             r.vcp = c == Light ? 0x10 : 0x12;
             if (GetVCPFeatureAndVCPFeatureReply(item.hPhysicalMonitor, r.vcp, nullptr, &n, &r.high))
                 r.value = r.percent(n);
         }
-        if (r.value < 0)
+        if (r.value < 0 && !isCancelled(active, generation))
             r.error = acquired ? GetLastError() : failure;
         return r;
     }
@@ -202,56 +213,100 @@ struct Physical {
 inline bool canToggle(const Display &d) {
     return d.identified && !d.clone && (d.hdr == Hdr::Off || d.hdr == Hdr::Active);
 }
-// Resolve the active path again before each operation. Probes never write.
+// One active display-config snapshot shared across a read-only batch. Writes always re-query fresh.
+struct DisplayTopology {
+    struct Path {
+        LUID adapterId{};
+        UINT32 targetId{};
+        wstring gdiName;
+        wstring key;
+    };
+    vector<Path> entries;
+    bool valid = false;
+    static DisplayTopology query(const std::atomic<unsigned> *active = nullptr, unsigned generation = 0) {
+        DisplayTopology topo;
+        if (isCancelled(active, generation))
+            return topo;
+        UINT32 n{}, m{};
+        vector<DISPLAYCONFIG_PATH_INFO> paths;
+        vector<DISPLAYCONFIG_MODE_INFO> modes;
+        for (int attempt = 0;; ++attempt) {
+            if (isCancelled(active, generation))
+                return topo;
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &m) != ERROR_SUCCESS || !n)
+                return topo;
+            paths.resize(n);
+            modes.resize(m);
+            LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, paths.data(), &m, modes.data(), nullptr);
+            if (result == ERROR_SUCCESS)
+                break;
+            if (result != ERROR_INSUFFICIENT_BUFFER || attempt >= 2)
+                return topo;
+        }
+        topo.entries.reserve(n);
+        for (UINT32 i = 0; i < n; ++i) {
+            if (isCancelled(active, generation))
+                return topo;
+            auto &src = paths[i].sourceInfo;
+            auto &dst = paths[i].targetInfo;
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+            name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, src.adapterId, src.id};
+            if (DisplayConfigGetDeviceInfo(&name.header))
+                continue;
+            Path entry{dst.adapterId, dst.id, name.viewGdiDeviceName, {}};
+            // A recycled GDI display name must never redirect a write to another target.
+            DISPLAYCONFIG_TARGET_DEVICE_NAME monitorName{};
+            monitorName.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof monitorName,
+                                  dst.adapterId, dst.id};
+            if (!DisplayConfigGetDeviceInfo(&monitorName.header)) {
+                wstring key = monitorName.monitorDevicePath;
+                if (key.starts_with(L"\\\\?\\") && key.find(L"#{") != wstring::npos) {
+                    key = key.substr(4, key.find(L"#{") - 4);
+                    std::replace(key.begin(), key.end(), L'#', L'\\');
+                    entry.key = std::move(key);
+                }
+            }
+            topo.entries.push_back(std::move(entry));
+        }
+        topo.valid = true;
+        return topo;
+    }
+};
+// Resolve the active path again before each write. Read batches may pass a shared snapshot.
 inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigned> *active = nullptr,
-                    unsigned generation = 0, int hdrTarget = -1) {
+                    unsigned generation = 0, int hdrTarget = -1, const DisplayTopology *snapshot = nullptr) {
     display.hdr = display.clone ? Hdr::Mirrored : Hdr::Unknown;
-    if (display.clone)
+    if (display.clone || isCancelled(active, generation))
         return -1;
     MONITORINFOEXW info{};
     info.cbSize = sizeof info;
     if (!GetMonitorInfo(display.monitor, &info))
         return -1;
-    UINT32 n{}, m{};
-    vector<DISPLAYCONFIG_PATH_INFO> paths;
-    vector<DISPLAYCONFIG_MODE_INFO> modes;
-    for (int attempt = 0;; ++attempt) {
-        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &m) != ERROR_SUCCESS || !n)
-            return -1;
-        paths.resize(n);
-        modes.resize(m);
-        LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, paths.data(), &m, modes.data(), nullptr);
-        if (result == ERROR_SUCCESS)
-            break;
-        if (result != ERROR_INSUFFICIENT_BUFFER || attempt >= 2)
-            return -1;
+    bool writing = target >= 0 || hdrTarget >= 0;
+    DisplayTopology fresh;
+    const DisplayTopology *topo = (!writing && snapshot) ? snapshot : nullptr;
+    if (!topo) {
+        fresh = DisplayTopology::query(active, generation);
+        topo = &fresh;
     }
-    for (UINT32 i = 0; i < n; ++i) {
-        auto &src = paths[i].sourceInfo;
-        auto &dst = paths[i].targetInfo;
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
-        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, src.adapterId, src.id};
-        if (DisplayConfigGetDeviceInfo(&name.header) || _wcsicmp(name.viewGdiDeviceName, info.szDevice))
+    if (!topo->valid)
+        return -1;
+    for (const auto &entry : topo->entries) {
+        if (isCancelled(active, generation))
+            return -1;
+        if (_wcsicmp(entry.gdiName.c_str(), info.szDevice))
             continue;
-        // A recycled GDI display name must never redirect a write to another target.
-        DISPLAYCONFIG_TARGET_DEVICE_NAME monitorName{};
-        monitorName.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof monitorName, dst.adapterId,
-                              dst.id};
-        if (DisplayConfigGetDeviceInfo(&monitorName.header))
+        if (entry.key.empty())
             return -1;
-        wstring key = monitorName.monitorDevicePath;
-        if (!key.starts_with(L"\\\\?\\") || key.find(L"#{") == wstring::npos)
-            return -1;
-        key = key.substr(4, key.find(L"#{") - 4);
-        std::replace(key.begin(), key.end(), L'#', L'\\');
-        if (_wcsicmp(key.c_str(), display.key.c_str()))
+        if (_wcsicmp(entry.key.c_str(), display.key.c_str()))
             continue;
         // GET_ADVANCED_COLOR_INFO_2, also build with SDKs predating the declaration.
         struct Mode {
             DISPLAYCONFIG_DEVICE_INFO_HEADER header;
             UINT32 flags, encoding, bits, active;
         } mode{};
-        mode.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(15), sizeof mode, dst.adapterId, dst.id};
+        mode.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(15), sizeof mode, entry.adapterId,
+                       entry.targetId};
         LONG status = DisplayConfigGetDeviceInfo(&mode.header);
         if (status != ERROR_SUCCESS) {
             // Earlier Windows builds cannot distinguish wide gamut from HDR.
@@ -259,7 +314,7 @@ inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigne
                 status == ERROR_CALL_NOT_IMPLEMENTED) {
                 DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO legacy{};
                 legacy.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof legacy,
-                                 dst.adapterId, dst.id};
+                                 entry.adapterId, entry.targetId};
                 if (DisplayConfigGetDeviceInfo(&legacy.header) == ERROR_SUCCESS)
                     display.hdr = legacy.advancedColorSupported ? Hdr::LegacyColor : Hdr::Unsupported;
             }
@@ -277,17 +332,18 @@ inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigne
                 UINT32 enableHdr;
             } change{};
             change.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(16), sizeof change,
-                             dst.adapterId, dst.id};
+                             entry.adapterId, entry.targetId};
             change.enableHdr = UINT32(hdrTarget);
-            if ((active && active->load() != generation) || DisplayConfigSetDeviceInfo(&change.header))
+            if (isCancelled(active, generation) || DisplayConfigSetDeviceInfo(&change.header))
                 return -1;
             return hdrTarget; // Accepted. The subsequent inventory supplies the actual state.
         }
         if (display.hdr != Hdr::Active)
             return -1;
         DISPLAYCONFIG_SDR_WHITE_LEVEL read{};
-        read.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof read, dst.adapterId, dst.id};
-        if (DisplayConfigGetDeviceInfo(&read.header))
+        read.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof read, entry.adapterId,
+                       entry.targetId};
+        if (isCancelled(active, generation) || DisplayConfigGetDeviceInfo(&read.header))
             return -1;
         if (target >= 0) {
             // Undocumented SET_SDR_WHITE_LEVEL packet used by Twinkle Tray 1.17.2.
@@ -297,10 +353,10 @@ inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigne
                 BYTE commit;
             } change{};
             change.header = {static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(0xffffffeeu), sizeof change,
-                             dst.adapterId, dst.id};
+                             entry.adapterId, entry.targetId};
             change.level = 1000 + 50 * std::clamp(target, 0, 100);
             change.commit = 1;
-            if ((active && active->load() != generation) || DisplayConfigSetDeviceInfo(&change.header) ||
+            if (isCancelled(active, generation) || DisplayConfigSetDeviceInfo(&change.header) ||
                 DisplayConfigGetDeviceInfo(&read.header))
                 return -1;
         }
@@ -308,18 +364,40 @@ inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigne
     }
     return -1;
 }
-inline vector<Display> scan(Wmi &wmi) {
+inline vector<Display> probeHdr(vector<Display> list, const std::atomic<unsigned> *active = nullptr,
+                                unsigned generation = 0) {
+    if (isCancelled(active, generation) || list.empty())
+        return list;
+    auto topo = DisplayTopology::query(active, generation);
+    for (auto &d : list) {
+        if (isCancelled(active, generation))
+            break;
+        d.range[Sdr].value = sdrLevel(d, -1, active, generation, -1, &topo);
+    }
+    return list;
+}
+inline vector<Display> scan(Wmi &wmi, const std::atomic<unsigned> *active = nullptr,
+                            unsigned generation = 0) {
+    if (isCancelled(active, generation))
+        return {};
     auto list = displays();
-    wmi.read(list);
-    for (auto &d : list)
+    if (isCancelled(active, generation))
+        return {};
+    wmi.read(list, active, generation);
+    for (auto &d : list) {
+        if (isCancelled(active, generation))
+            return {};
         if (d.identified && d.instance.empty() && !d.clone) {
             Physical p(d.monitor);
-            d.range[Light] = p.read(Light);
-            d.range[Contrast] = p.read(Contrast);
+            d.range[Light] = p.read(Light, active, generation);
+            if (isCancelled(active, generation))
+                return {};
+            d.range[Contrast] = p.read(Contrast, active, generation);
         }
-    for (auto &d : list)
-        d.range[Sdr].value = sdrLevel(d);
-    return list;
+    }
+    if (isCancelled(active, generation))
+        return {};
+    return probeHdr(std::move(list), active, generation);
 }
 struct Job {
     unsigned generation;
@@ -333,7 +411,7 @@ struct Job {
     Range cached{};
     wstring instance;
     unsigned ticket{};
-    bool probe{}, sample{};
+    bool probe{}, sample{}, fromBrightnessEvent{};
 };
 inline int change(Wmi &wmi, const Job &job, const std::atomic<unsigned> *active = nullptr) {
     auto cancelled = [&] { return active && active->load() != job.generation; };
@@ -354,7 +432,7 @@ inline int change(Wmi &wmi, const Job &job, const std::atomic<unsigned> *active 
                 if (job.channel != Light || cancelled() || !wmi.set(d.instance, job.target))
                     return -1;
                 d.range[Light].value = -1;
-                wmi.read(list);
+                wmi.read(list, active, job.generation);
                 return d.range[Light].value;
             }
             Physical p(d.monitor);
@@ -369,14 +447,14 @@ inline int change(Wmi &wmi, const Job &job, const std::atomic<unsigned> *active 
             }
             if (!p.acquired)
                 return -1;
-            Range r = job.cached.value >= 0 ? job.cached : p.read(job.channel);
+            Range r = job.cached.value >= 0 ? job.cached : p.read(job.channel, active, job.generation);
             if (r.value < 0)
                 return -1;
             auto set = job.channel == Light ? SetMonitorBrightness : SetMonitorContrast;
             if (cancelled() || !(r.vcp ? SetVCPFeature(p.item.hPhysicalMonitor, r.vcp, r.raw(job.target))
                                        : set(p.item.hPhysicalMonitor, r.raw(job.target))))
                 return -1;
-            return p.read(job.channel).value;
+            return p.read(job.channel, active, job.generation).value;
         }
     return -1;
 }
@@ -406,13 +484,12 @@ class Worker {
                     jobs.pop_front();
                     lock.unlock();
                     if (job.sample) {
-                        wmi.read(job.result);
+                        wmi.read(job.result, &active, job.generation);
                     } else if (job.probe) {
-                        job.result = displays();
-                        for (auto &d : job.result)
-                            d.range[Sdr].value = sdrLevel(d);
+                        if (!isCancelled(&active, job.generation))
+                            job.result = probeHdr(displays(), &active, job.generation);
                     } else if (job.key.empty())
-                        job.result = scan(wmi);
+                        job.result = scan(wmi, &active, job.generation);
                     else
                         job.actual = change(wmi, job, &active);
                     lock.lock();

@@ -1,99 +1,30 @@
-# Dimmer Native 1.0.0 for Windows
+# Dimmer
 
-[Desktop builds for Windows, macOS and Linux](native/desktop/README.md) cover platform support and checks.
+[![Windows v1.0.0](https://img.shields.io/badge/Windows-v1.0.0-7454bc)](https://github.com/ryanspice/dimmer/tree/v1.0.0) · [All tags](https://github.com/ryanspice/dimmer/tags) · [Source ZIP](https://github.com/ryanspice/dimmer/archive/refs/tags/v1.0.0.zip)
 
-[Dimmer Native 1.0.0](native/README.md) is the standalone C++ tray app with hardware brightness, software dimming and automation. Build with **./native/build.ps1**. The macOS and Linux ports are previews.
+I bought a Surface Book with a broken backlight. The Windows brightness slider moved. The screen stayed bright.
 
-## Original WinUI project
+I wanted the slider back and the taskbar to dim with everything else.
 
-[![Windows build](https://github.com/ryanspice/dimmer/actions/workflows/build.yml/badge.svg)](https://github.com/ryanspice/dimmer/actions/workflows/build.yml)
-[![Source version](https://img.shields.io/badge/WinUI%20version-0.1.0-blue)](#build-and-run)
+From the tray, adjust each monitor, toggle HDR where supported, or use **Extra dim** when 0% is still too bright. On my Book I use **… → Extra dim follows Windows brightness**.
 
-Dim the whole Windows display from the system tray, including below the monitor's lowest brightness setting. The tray opens one small Mica flyout. The dimming layer is separate from the controls: it is designed to sit above the desktop without taking focus or intercepting clicks.
+<img src="docs/screenshots/dark.png" width="260" alt="Dark mode with HDR"> <img src="docs/screenshots/light.png" width="260" alt="Light mode"> <img src="docs/screenshots/slim.png" width="260" alt="Slim mode">
 
-**Status:** Windows x64 source preview **0.1.0**, developed and tested on Windows 11. There is no signed installer or packaged release yet. A Windows build and a hidden startup test have passed. Full taskbar, touch, docking, and performance checks on a Surface Book are still open.
+## Run it on Windows
 
-## Why I built it
+```powershell
+.\native\build.ps1
+.\bin\native\DimmerNative.exe
+```
 
-I bought a Surface Book with a broken backlight and have relied on dimming tools ever since. The tools helped me keep using the machine, but they never worked quite the way I wanted: the taskbar could sit outside the dim layer and display changes could leave things out of sync. Dimmer is a software workaround, not a repair for a failed backlight. The replacement should just dim the screen: Start, the tray and the apps underneath should still receive every click. The only visible app window should be the controls I asked to open.
+[Windows guide](native/README.md) · [macOS and Linux previews](native/desktop/README.md) · [Original WinUI source preview **0.1.0**](Dimmer.csproj)
 
-The other goal is idle cost. A static shade doesn't need to capture the desktop or redraw on a timer. This project uses small, event-driven layers so there is something concrete to compare against the old setup. A 90% reduction in measurable idle CPU cost is a target, **not a benchmark result**.
+Thanks to Nelson Pires for [Dimmer](https://www.nelsonpires.com/software/dimmer) and Alexander Frangos for [Twinkle Tray](https://twinkletray.com/).
 
-## What it does
+## More of my projects
 
-| Feature | Current behavior |
-| --- | --- |
-| Tray controls | Left-click to toggle the flyout. The slider runs from 0% to 75% software dimming. |
-| Clear and Exit | **Clear dimming** restores the undimmed display and keeps the app running. **Exit** also removes the tray app. |
-| Display coverage | One click-through layer per active monitor. It uses full monitor bounds, not only the work area. |
-| Display changes | Reconciles layers on display changes and resume. It clears them on session lock and reapplies the current level on unlock. |
-| App switching | The passive layers are not normal task-switcher windows. Opening the flyout is the only interaction that deliberately brings controls forward. |
-| Local operation | No login, telemetry, network connection, startup entry or saved brightness profile. Relaunching starts with dimming off. |
+- [PocketMic LAN](https://github.com/ryanspice/pocketmic-lan) turns your phone into a mic for your PC.
+- [SynergyWebOS](https://github.com/ryanspice/SynergyWebOS) shares your keyboard and mouse with a rooted webOS TV.
+- [HomeWebOS](https://github.com/ryanspice/HomeWebOS) is my custom launcher for LG TVs.
 
-## Build and run
-
-Install Git and the **x64 .NET 8 SDK** on Windows 11. The first build restores the pinned Windows App SDK packages. You don't need administrator access to run Dimmer.
-
-Run this once in PowerShell:
-
-~~~powershell
-New-Item -ItemType Directory -Force C:\Dev | Out-Null
-git clone https://github.com/ryanspice/dimmer.git C:\Dev\dimmer
-Set-Location C:\Dev\dimmer
-dotnet build .\Dimmer.csproj
-~~~
-
-If you've already cloned it, use `git pull --ff-only` from the existing checkout instead. The WinUI build output is a directory; keep its supporting files together with the executable.
-
-### Check startup before dimming
-
-~~~powershell
-$exe = '.\bin\Debug\net8.0-windows10.0.19041.0\win-x64\Dimmer.exe'
-$smoke = Start-Process -FilePath $exe -ArgumentList '--verify-hidden' -PassThru -Wait -WindowStyle Hidden
-if ($smoke.ExitCode -ne 0) { throw "Hidden startup failed: $($smoke.ExitCode)" }
-~~~
-
-Exit any running copy of **this** app before the smoke test. The test boots WinUI, creates the flyout without showing it, probes a hidden layered window, and exits. It does not open the tray or change the display.
-
-### Use the app
-
-~~~powershell
-Start-Process -FilePath $exe -WindowStyle Hidden
-~~~
-
-1. Find **Dimmer** in the notification area. Check the tray overflow arrow if the icon is hidden.
-2. Open the flyout and try a low setting, such as 15%. Close the flyout, then try Start, the clock and a pinned app. They should remain clickable.
-3. If you already use another dimming app, exit it manually before comparing the two. This project does not stop or uninstall any other dimmer. If layers appear to stack, clear Dimmer first.
-4. To undo the effect, right-click the tray icon and use **Clear dimming**. Use **Exit** to stop completely.
-
-## How it works
-
-- [App.xaml.cs](App.xaml.cs) owns the tray lifecycle and WinUI 3 Mica flyout. Its placement follows the taskbar's monitor and DPI.
-- [DimLayer.cs](DimLayer.cs) uses native [Windows layered windows](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features) with alpha, click-through and no-activation styles. It does not read the screen, apply a filter to captured pixels or poll the display.
-- [ShellBroadcasts.cs](ShellBroadcasts.cs) listens for system setting changes and Explorer's taskbar recreation. A hidden notification window has no controls.
-- [Dimmer.csproj](Dimmer.csproj) specifies the x64 Windows build and pinned UI SDK dependencies.
-
-## Automated builds and platform targets
-
-GitHub Actions builds Windows x64 on pushes and pull requests to main. It checks that the project, manifest and README agree on the version and verifies that the executable was produced. The badge reports the actual workflow result. CI does not publish binaries or exercise clicks, displays or the system tray.
-
-| Platform | Status |
-| --- | --- |
-| Windows 11 x64 | Current source build. Build and hidden startup verified; Surface Book acceptance remains open. |
-| Older Windows | Target: test Windows 10 with a plain native flyout when Mica is unavailable. A standalone legacy build for still-older Windows needs its own compiler/runtime and physical acceptance. Not available yet. |
-| macOS | Planned menu-bar app and one passive, click-through layer per display. No package or support claim yet. |
-| Linux | Planned separately for X11 and Wayland. Desktop/compositor support determines whether a passive layer is feasible; a test on one desktop will not count for all. |
-
-The cross-platform goal is the same small tray or menu-bar workflow, not identical rendering code. Each target needs its own build, input-pass-through and multi-display checks.
-
-## Limitations and verification
-
-This is a software shade, not a backlight controller. It does not change the hardware brightness setting or claim panel power savings. Hardware controls, per-monitor presets, gamma and HDR tuning are outside this preview. A fullscreen application, system security surface or shell change can affect overlay order; test the apps and display modes you use.
-
-For a real comparison on a Surface Book:
-
-- Try Start, pinned apps, Explorer, touch, the notification area and taskbar auto-hide. Restart Explorer while dimming is active and check that the tray and correct layering return.
-- Rotate, change DPI or resolution, dock an external display, and lock/resume. Check that the shade covers each active monitor without gaps or stale layers.
-- Compare the old and new dimmers separately at the same apparent brightness, topology and power mode. Capture several matched idle and interaction runs, including both process and DWM CPU/GPU cost, wakeups and memory. If the old dimmer is already below measurement resolution, publish absolute numbers rather than a percentage.
-
-For bug reports, include the Windows build, display count, DPI, whether the taskbar auto-hides, and steps to reproduce. Don't include screenshots with private contents. If dimming is stuck, clear or exit from the tray before collecting anything.
+If Dimmer made your screen easier on the eyes, you can [buy me a coffee ☕](https://www.buymeacoffee.com/ryanspice).

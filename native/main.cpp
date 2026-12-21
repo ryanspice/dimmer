@@ -120,6 +120,18 @@ int lat = 99999, lon = 99999, idleMinutes = 5, idleShade = 55, profile = -1;
 std::map<wstring, int> savedLight, savedShade;
 int lastSlot = -1;
 Control dragging = None;
+int lastDragSample = -1;
+std::vector<DWORD> paintPixels;
+bool fgHookActive = false;
+HPOWERNOTIFY brightnessNotify = nullptr;
+// GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS is absent from older MinGW headers.
+constexpr GUID guidCurrentMonitorBrightness = {
+    0x8ffee2c6, 0x2d01, 0x46be, {0xad, 0xb9, 0x39, 0x8a, 0xdd, 0xc5, 0xb4, 0xff}};
+UINT followTimerInterval(bool hasFollow, bool eventDriven) {
+    if (!hasFollow)
+        return 0;
+    return eventDriven ? 15000 : 1500;
+}
 float scale = 1;
 wstring ini, message, digits;
 Control editing = None;
@@ -218,10 +230,23 @@ int shadeFor(const Display &d) {
     return levels.contains(d.key) ? levels.at(d.key) : 0;
 }
 void followTimer() {
-    if (std::any_of(screens.begin(), screens.end(), follows))
-        SetTimer(window, 13, 1500, nullptr);
-    else
+    bool hasFollow = std::any_of(screens.begin(), screens.end(), follows);
+    if (hasFollow) {
+        if (brightnessNotify)
+            return;
+        if (window)
+            brightnessNotify = RegisterPowerSettingNotification(window, &guidCurrentMonitorBrightness,
+                                                                DEVICE_NOTIFY_WINDOW_HANDLE);
+        // Registration can succeed on a driver that never sends a notification.
+        SetTimer(window, 13, followTimerInterval(true, false), nullptr);
+    } else {
+        if (brightnessNotify) {
+            UnregisterPowerSettingNotification(brightnessNotify);
+            brightnessNotify = nullptr;
+        }
+        KillTimer(window, 20);
         KillTimer(window, 13);
+    }
 }
 void setFollow(Display &d, bool enabled) {
     if (d.follow == enabled)
@@ -320,6 +345,7 @@ void invalidateInventory() {
     KillTimer(window, 11);
     cancelPending();
     dragging = None;
+    lastDragSample = -1;
     if (GetCapture() == window)
         ReleaseCapture();
     sampling = false;
@@ -333,6 +359,7 @@ void rescan() {
     if (GetCapture() == window)
         ReleaseCapture();
     dragging = None;
+    lastDragSample = -1;
     sampling = false;
     scanning = true;
     requests.clear();
@@ -408,12 +435,13 @@ bool probeMatches(const vector<Display> &old, const vector<Display> &next) {
     }
     return true;
 }
-void sampleWindows() {
+bool sampleWindows(bool fromEvent = false) {
     if (sampling || locked || scanning || !paused.empty() || !requests.empty() || dragging != None)
-        return;
+        return false;
     Job job{generation, {}};
     job.serial = serial;
     job.sample = true;
+    job.fromBrightnessEvent = fromEvent;
     for (auto &d : screens)
         if (follows(d)) {
             Display target{};
@@ -423,7 +451,9 @@ void sampleWindows() {
     if (!job.result.empty()) {
         sampling = true;
         worker.submit(std::move(job));
+        return true;
     }
+    return false;
 }
 void queueProbe() {
     if (locked || scanning || probing || !requests.empty() || dragging != None || menuOpen)
@@ -460,8 +490,11 @@ void complete(Job &j) {
                     d.range[Light].value = inverseLevel(n.windowsLevel, d.midpoint);
                     changed = true;
                 }
-        if (changed)
+        if (changed) {
+            if (!j.fromBrightnessEvent)
+                SetTimer(window, 13, followTimerInterval(true, false), nullptr);
             apply();
+        }
         return;
     }
     if (j.probe) {
@@ -529,6 +562,8 @@ void complete(Job &j) {
             hdrPending.clear();
         }
         followTimer();
+        if (profiles || schedule || autoIdle)
+            SetTimer(window, 4, 100, nullptr);
         displayEvent("inventory");
         KillTimer(window, 11);
         bool warming = recoveryStep < 3 &&
@@ -665,6 +700,7 @@ void pauseShade() {
         levels.clear();
     }
     idle = false;
+    SetTimer(window, 4, 100, nullptr);
     apply();
 }
 int scheduledSlot(SYSTEMTIME t) {
@@ -739,11 +775,45 @@ void tick() {
         preset(lastSlot, true);
     }
 }
+UINT nextAutomationDelayMs() {
+    if (locked || scanning)
+        return 0;
+    if (!paused.empty())
+        return (autoIdle || profiles || schedule) ? 15000 : 0;
+    UINT delay = profiles ? (fgHookActive ? 15000 : 1000) : 0;
+    auto consider = [&](UINT ms) {
+        if (!delay || ms < delay)
+            delay = ms;
+    };
+    if (autoIdle) {
+        if (idle) {
+            consider(1000);
+        } else {
+            LASTINPUTINFO input{sizeof(input)};
+            if (GetLastInputInfo(&input)) {
+                DWORD elapsed = GetTickCount() - input.dwTime;
+                DWORD target = DWORD(idleMinutes) * 60000;
+                if (elapsed >= target)
+                    consider(100);
+                else
+                    consider(std::clamp<UINT>(target - elapsed, 1000, 60000));
+            } else {
+                consider(1000);
+            }
+        }
+    }
+    if (schedule && profile < 0) {
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        // Fixed and solar schedule boundaries both use whole local minutes.
+        consider(60000 - t.wSecond * 1000 - t.wMilliseconds);
+    }
+    return delay;
+}
 void timers() {
-    if (refreshSeconds)
-        SetTimer(window, 9, std::max(5, refreshSeconds) * 1000, nullptr);
-    if (autoIdle || schedule || profiles)
-        SetTimer(window, 4, (autoIdle || profiles) ? 1000 : 15000, nullptr);
+    UINT autoDelay = nextAutomationDelayMs();
+    if (autoDelay)
+        SetTimer(window, 4, autoDelay, nullptr);
     else
         KillTimer(window, 4);
 }
@@ -895,7 +965,7 @@ void bindKeys() {
 }
 void stopWheel();
 enum AppearanceCommand { SlimMode = 80, MonoIcon, ResetAppearance, SelectDisplay, ToggleLink, FirstPart };
-static_assert(SlimMode > 70 && FirstPart + Parts <= 100);
+static_assert(SlimMode > 70 && int(FirstPart) + int(Parts) <= 100);
 bool leadingRepair = false, deferredRepair = false, hookFallback = false;
 void requestRepair() {
     if (!includeBar || locked || shades.windows.empty())
@@ -1051,7 +1121,7 @@ void menu(bool devices) {
     message.clear();
     if ((menuGeneration != generation || locked) && id != 11 && id != 9)
         return;
-    if (id >= FirstPart && id < FirstPart + Parts) {
+    if (id >= FirstPart && id < int(FirstPart) + int(Parts)) {
         hidden ^= 1 << (id - FirstPart);
         save(slim ? L"SlimHiddenParts" : L"HiddenParts", hidden);
         if (!slim)
@@ -1186,15 +1256,15 @@ void menu(bool devices) {
     case 4:
         autoIdle = !autoIdle;
         save(L"Idle", autoIdle);
-        timers();
         tick();
+        timers();
         break;
     case 5:
         schedule = !schedule;
         save(L"Schedule", schedule);
         lastSlot = -1;
-        timers();
         tick();
+        timers();
         break;
     case 6:
     case 7:
@@ -1416,9 +1486,14 @@ void mouseInput(LPARAM lp) {
         step((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? Shade : Brightness, stepSize * steps);
 }
 void CALLBACK shellEvent(HWINEVENTHOOK, DWORD event, HWND h, LONG object, LONG, DWORD, DWORD) {
-    if (!h || shades.windows.empty() || !includeBar || object != OBJID_WINDOW)
+    if (!h || object != OBJID_WINDOW)
         return;
     if (event == EVENT_OBJECT_HIDE)
+        return;
+    if (event == EVENT_SYSTEM_FOREGROUND && profiles && !locked && !scanning && !screens.empty() &&
+        paused.empty())
+        SetTimer(window, 4, 80, nullptr);
+    if (shades.windows.empty() || !includeBar)
         return;
     HWND root = GetAncestor(h, GA_ROOT);
     if (event != EVENT_SYSTEM_FOREGROUND && h != GetDesktopWindow() && !shellSurface(root))
@@ -1538,9 +1613,11 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(h, &r);
         if (r.right && r.bottom) {
             // Preserve premultiplied alpha when copying to the extended DWM frame.
-            std::vector<DWORD> pixels(size_t(r.right) * r.bottom);
+            size_t needed = size_t(r.right) * size_t(r.bottom);
+            if (paintPixels.size() != needed)
+                paintPixels.resize(needed);
             Bitmap bitmap(r.right, r.bottom, r.right * 4, PixelFormat32bppPARGB,
-                          reinterpret_cast<BYTE *>(pixels.data()));
+                          reinterpret_cast<BYTE *>(paintPixels.data()));
             {
                 Graphics buffer(&bitmap);
                 render(buffer, view, scale, useBackdrop);
@@ -1550,7 +1627,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             BITMAPINFO info{};
             info.bmiHeader = {sizeof(BITMAPINFOHEADER), r.right, -r.bottom, 1, 32, BI_RGB};
-            SetDIBitsToDevice(dc, 0, 0, r.right, r.bottom, 0, 0, 0, r.bottom, pixels.data(), &info,
+            SetDIBitsToDevice(dc, 0, 0, r.right, r.bottom, 0, 0, 0, r.bottom, paintPixels.data(), &info,
                               DIB_RGB_COLORS);
         }
         EndPaint(h, &ps);
@@ -1580,8 +1657,13 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, h, 0};
         TrackMouseEvent(&e);
-        if (dragging != None)
-            adjust(dragging, sliderValue(x, dragging == Shade ? 75 : 100));
+        if (dragging != None) {
+            int value = sliderValue(x, dragging == Shade ? 75 : 100);
+            if (value != lastDragSample) {
+                lastDragSample = value;
+                adjust(dragging, value);
+            }
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
@@ -1604,7 +1686,8 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             dragging = c;
             SetCapture(h);
-            adjust(c, sliderValue(x, c == Shade ? 75 : 100));
+            lastDragSample = sliderValue(x, c == Shade ? 75 : 100);
+            adjust(c, lastDragSample);
         } else
             activate(c);
         return 0;
@@ -1612,6 +1695,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
         dragging = None;
+        lastDragSample = -1;
         if (GetCapture() == h)
             ReleaseCapture();
         return 0;
@@ -1762,15 +1846,38 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(h, 2, 400, nullptr);
         }
         return 0;
+    case WM_TIMECHANGE:
+        if (window && !locked) {
+            tick();
+            timers();
+        }
+        return 0;
     case WM_POWERBROADCAST:
+        if (wp == PBT_POWERSETTINGCHANGE && lp) {
+            auto ps = reinterpret_cast<const POWERBROADCAST_SETTING *>(lp);
+            if (brightnessNotify && !locked && IsEqualGUID(ps->PowerSetting, guidCurrentMonitorBrightness)) {
+                SetTimer(h, 13, followTimerInterval(true, true), nullptr);
+                // Coalesce rapid key repeats and read the authoritative value after the driver settles.
+                SetTimer(h, 20, 80, nullptr);
+            }
+            return TRUE;
+        }
         if (material == autoMaterial && (wp == PBT_APMPOWERSTATUSCHANGE || wp == PBT_APMRESUMEAUTOMATIC))
             updateTheme();
         if (wp == PBT_APMSUSPEND) {
+            if (brightnessNotify) {
+                UnregisterPowerSettingNotification(brightnessNotify);
+                brightnessNotify = nullptr;
+                KillTimer(h, 13);
+                KillTimer(h, 20);
+            }
             releaseEffect();
             invalidateInventory();
         }
-        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
+        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
             SetTimer(h, 2, 750, nullptr);
+            timers();
+        }
         return TRUE;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) {
@@ -1792,8 +1899,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 double left = std::max(0.0, 1.0 - (GetTickCount64() - motionStart) / 140.0);
                 RECT bounds{};
                 GetWindowRect(h, &bounds);
-                SetWindowPos(h, nullptr, bounds.left, restingY + int(offsetY * left * left * left),
-                             0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+                int nextY = restingY + int(offsetY * left * left * left);
+                if (nextY != bounds.top)
+                    SetWindowPos(h, nullptr, bounds.left, nextY, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
                 if (left > 0)
                     return 0;
             }
@@ -1812,8 +1921,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 10 || wp == 13)
             for (auto &job : worker.take())
                 complete(job);
-        if (wp == 13)
-            sampleWindows();
+        if (wp == 13 || wp == 20) {
+            if (!sampleWindows(wp == 20) && wp == 20 && brightnessNotify)
+                SetTimer(h, 13, followTimerInterval(true, false), nullptr);
+        }
         if (wp == 10 && desktopEffect.enabled && !scanning && !locked && !menuOpen && dragging == None)
             apply();
         if (wp == 10 || wp == 12)
@@ -1849,8 +1960,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     displayEvent(raised ? "shell-still-above" : "shell-raise-failed");
             }
         }
-        if (wp == 4)
+        if (wp == 4) {
             tick();
+            timers();
+        }
         if (wp == 5 && !registerTray()) {
             clearShade();
             PostQuitMessage(1);
@@ -2142,6 +2255,38 @@ int check(bool overlay, bool verifyBacklight) {
     Wmi wmi;
     std::atomic<unsigned> current{2};
     expect(change(wmi, Job{1, L"test"}, &current) == -1, "cancel stale write before hardware access");
+    expect(scan(wmi, &current, 1).empty() && !DisplayTopology::query(&current, 1).valid,
+           "cancel stale scan and probe before driver work");
+#ifdef _MSC_VER
+    expect(IsEqualGUID(guidCurrentMonitorBrightness, GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS),
+           "brightness notification matches Windows SDK");
+#endif
+    expect(followTimerInterval(false, true) == 0 && followTimerInterval(true, true) == 15000 &&
+               followTimerInterval(true, false) == 1500,
+           "follow brightness uses slow reconciliation poll when event-driven and 1.5s fallback otherwise");
+    {
+        bool savedProfiles = profiles, savedIdle = autoIdle, savedSchedule = schedule, savedFg = fgHookActive;
+        profiles = true;
+        autoIdle = false;
+        schedule = false;
+        fgHookActive = true;
+        expect(nextAutomationDelayMs() == 15000, "foreground hook retains a slow profile watchdog");
+        fgHookActive = false;
+        expect(nextAutomationDelayMs() == 1000, "profiles falls back to 1s poll without foreground hook");
+        profiles = false;
+        schedule = true;
+        int prevProfile = profile;
+        profile = -1;
+        UINT schedDelay = nextAutomationDelayMs();
+        expect(schedDelay >= 1 && schedDelay <= 60000, "schedule uses bounded deadline delay");
+        profile = prevProfile;
+        profiles = savedProfiles;
+        autoIdle = savedIdle;
+        schedule = savedSchedule;
+        fgHookActive = savedFg;
+    }
+    clearShellPidCache();
+    expect(shellPidCache().empty(), "shell PID cache clears cleanly");
     screens = scan(wmi);
     expect(!screens.empty(), "monitor inventory");
     for (auto &d : screens) {
@@ -2203,9 +2348,7 @@ int check(bool overlay, bool verifyBacklight) {
     expect(recovered && reader.take().empty(), "missed worker wakeup drains once");
     reader.stop();
     expect(delivered, "worker cancel, rescan, completion and stop");
-    auto live = displays();
-    for (auto &display : live)
-        display.range[Sdr].value = sdrLevel(display);
+    auto live = probeHdr(displays());
     expect(probeMatches(screens, live), "monitor probe identity after rescan");
     if (verifyBacklight) {
         bool tested = false;
@@ -2394,8 +2537,11 @@ int check(bool overlay, bool verifyBacklight) {
         RECT bounds{};
         GetWindowRect(primaryBar, &bounds);
         POINT center{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
-        HWND beforeHit = GetAncestor(WindowFromPoint(center), GA_ROOT);
+        auto hitRoot = [&] { return GetAncestor(WindowFromPoint(center), GA_ROOT); };
+        HWND beforeHit = hitRoot();
         adjust(Shade, 2, true);
+        if (primaryBar && beforeHit == primaryBar)
+            expect(hitRoot() == primaryBar, "initial taskbar hit through shade");
         DwmFlush();
         recordFocus("shade");
         expect(shades.windows.size() == screens.size(), "one shade per screen");
@@ -2426,11 +2572,23 @@ int check(bool overlay, bool verifyBacklight) {
                 DestroyWindow(panel);
         }
         if (auto bar = FindWindow(L"Shell_TrayWnd", nullptr)) {
-            if (beforeHit == bar)
-                expect(GetAncestor(WindowFromPoint(center), GA_ROOT) == bar,
-                       "taskbar hit test through shade");
-            else
-                out << "SKIP taskbar hit test (taskbar not reachable before shade)\n";
+            HWND afterHit = hitRoot();
+            if (afterHit == bar)
+                expect(bar == primaryBar, "taskbar hit test through shade");
+            else {
+                // A fullscreen app can reclaim the taskbar point during composition.
+                // Compare against the same desktop with only our test layers hidden.
+                for (auto &[key, layer] : shades.windows)
+                    ShowWindow(layer, SW_HIDE);
+                DwmFlush();
+                HWND uncovered = hitRoot();
+                expect(afterHit && afterHit == uncovered, "same hit target with and without test layers");
+                if (uncovered != bar)
+                    out << "SKIP composed taskbar hit (taskbar point covered without shade)\n";
+                for (auto &[key, layer] : shades.windows)
+                    ShowWindow(layer, SW_SHOWNOACTIVATE);
+                shades.raise(window);
+            }
             // Reproduce the ordering failure by lowering only our own temporary windows.
             for (auto &[key, layer] : shades.windows)
                 SetWindowPos(layer, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -2553,15 +2711,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
         auto fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, shellEvent, 0, 0,
                                   WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        auto shell = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, nullptr, shellEvent, 0, 0,
-                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        auto shellShow = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, shellEvent, 0, 0,
+                                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        auto shellReorder = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr, shellEvent,
+                                            0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         auto uncloaked = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
                                          shellEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        hookFallback = !fg || !shell || !uncloaked;
+        fgHookActive = fg != nullptr;
+        hookFallback = !fg || !shellShow || !shellReorder || !uncloaked;
         if (hookFallback)
             displayEvent("shell-hook-fallback");
         bindKeys();
         worker.start(window);
+        if (refreshSeconds)
+            SetTimer(window, 9, std::max(5, refreshSeconds) * 1000, nullptr);
         SetTimer(window, 10, 15000, nullptr);
         rescan();
         timers();
@@ -2577,10 +2740,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         result = int(msg.wParam);
         stopWheel();
+        if (brightnessNotify) {
+            UnregisterPowerSettingNotification(brightnessNotify);
+            brightnessNotify = nullptr;
+        }
         if (fg)
             UnhookWinEvent(fg);
-        if (shell)
-            UnhookWinEvent(shell);
+        if (shellShow)
+            UnhookWinEvent(shellShow);
+        if (shellReorder)
+            UnhookWinEvent(shellReorder);
         if (uncloaked)
             UnhookWinEvent(uncloaked);
         WTSUnRegisterSessionNotification(window);

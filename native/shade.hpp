@@ -37,6 +37,16 @@ inline bool shellPanelHost(const wchar_t *path) {
             return true;
     return false;
 }
+struct PidShellCacheEntry {
+    FILETIME created{};
+    ULONGLONG expires{};
+    bool matched{};
+};
+inline std::map<DWORD, PidShellCacheEntry> &shellPidCache() {
+    static std::map<DWORD, PidShellCacheEntry> cache;
+    return cache;
+}
+inline void clearShellPidCache() { shellPidCache().clear(); }
 inline bool shellSurface(HWND h) {
     if (!h || h == GetDesktopWindow() || GetAncestor(h, GA_ROOT) != h)
         return false;
@@ -49,13 +59,29 @@ inline bool shellSurface(HWND h) {
     GetWindowThreadProcessId(h, &pid);
     if (!pid || pid == GetCurrentProcessId())
         return false;
+    auto now = GetTickCount64();
+    auto &cache = shellPidCache();
     auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process)
         return false;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    bool identified = GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
+    if (auto it = cache.find(pid); identified && it != cache.end() && it->second.expires > now &&
+        CompareFileTime(&created, &it->second.created) == 0) {
+        CloseHandle(process);
+        return it->second.matched;
+    }
     wchar_t path[1024]{};
     DWORD size = 1024;
-    bool matched = QueryFullProcessImageName(process, 0, path, &size) && shellPanelHost(path);
+    bool queried = QueryFullProcessImageName(process, 0, path, &size) != FALSE;
+    bool matched = queried && shellPanelHost(path);
     CloseHandle(process);
+    if (cache.size() >= 256)
+        std::erase_if(cache, [now](const auto &entry) { return entry.second.expires <= now; });
+    if (cache.size() >= 256)
+        cache.clear();
+    if (identified && queried)
+        cache[pid] = {created, now + 2000, matched};
     return matched;
 }
 inline bool visibleSurface(HWND h, RECT &area) {
@@ -88,45 +114,74 @@ struct Shades {
                               nullptr);
     }
 
+    struct LayerState {
+        RECT rect{};
+        BYTE alpha{};
+        COLORREF tint{};
+        bool shown = false;
+    };
     std::map<wstring, HWND> windows;
+    std::map<wstring, LayerState> states;
     void clear() {
         for (auto &[key, h] : windows)
             DestroyWindow(h);
         windows.clear();
+        states.clear();
     }
     bool apply(const vector<Display> &screens, const std::map<wstring, int> &levels, bool includeBar,
                HWND panel) {
         std::map<wstring, bool> keep;
+        bool stackChanged = false;
         for (const auto &d : screens) {
             auto it = levels.find(d.key);
             if (it == levels.end() || it->second <= 0)
                 continue;
             keep[d.key] = true;
             HWND &h = windows[d.key];
-            if (!h)
+            auto &st = states[d.key];
+            if (!h) {
                 h = create();
-            if (h && COLORREF(GetWindowLongPtr(h, GWLP_USERDATA)) != tint) {
-                SetWindowLongPtr(h, GWLP_USERDATA, tint);
-                InvalidateRect(h, nullptr, FALSE);
+                st = {};
+                stackChanged = true;
             }
-            RECT r = includeBar ? d.bounds : d.work;
-            if (!h ||
-                !SetLayeredWindowAttributes(
-                    h, 0, transparentTest ? 0 : BYTE((std::clamp(it->second, 0, 75) * 255 + 50) / 100),
-                    LWA_ALPHA) ||
-                !SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                              SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)) {
+            if (!h) {
                 clear();
                 return false;
+            }
+            if (!st.shown || st.tint != tint) {
+                SetWindowLongPtr(h, GWLP_USERDATA, tint);
+                InvalidateRect(h, nullptr, FALSE);
+                st.tint = tint;
+            }
+            BYTE alpha = transparentTest ? 0 : BYTE((std::clamp(it->second, 0, 75) * 255 + 50) / 100);
+            if (!st.shown || st.alpha != alpha) {
+                if (!SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA)) {
+                    clear();
+                    return false;
+                }
+                st.alpha = alpha;
+            }
+            RECT r = includeBar ? d.bounds : d.work;
+            if (!st.shown || !EqualRect(&r, &st.rect)) {
+                if (!SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                  SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW)) {
+                    clear();
+                    return false;
+                }
+                st.rect = r;
+                st.shown = true;
+                stackChanged = true;
             }
         }
         std::erase_if(windows, [&](auto &item) {
             if (keep.contains(item.first))
                 return false;
             DestroyWindow(item.second);
+            states.erase(item.first);
+            stackChanged = true;
             return true;
         });
-        if (panel && IsWindowVisible(panel))
+        if (stackChanged && panel && IsWindowVisible(panel))
             SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return true;
     }
@@ -148,17 +203,49 @@ struct Shades {
         return false;
     }
     bool behindShell() const {
-        if (behindBar())
-            return true;
-        // Walk only as far as the lowest shade. Some shell flyouts never take focus.
-        size_t remaining = windows.size();
+        if (windows.empty())
+            return false;
+        // Single top-down Z-order pass covering both taskbars and shell flyouts.
+        struct Layer {
+            HWND hwnd{};
+            RECT rect{};
+            bool seen = false;
+        };
+        vector<Layer> layers;
+        layers.reserve(windows.size());
+        for (auto &[key, h] : windows) {
+            RECT r{};
+            if (GetWindowRect(h, &r))
+                layers.push_back({h, r, false});
+        }
+        size_t remaining = layers.size();
         HWND h = GetTopWindow(nullptr);
-        for (int i = 0; remaining && h && i < 512; ++i, h = GetWindow(h, GW_HWNDNEXT)) {
-            if (std::any_of(windows.begin(), windows.end(), [h](auto &item) { return item.second == h; })) {
-                --remaining;
-                continue;
+        for (int i = 0; remaining && h && i < 1024; ++i, h = GetWindow(h, GW_HWNDNEXT)) {
+            bool isOwnLayer = false;
+            for (auto &layer : layers) {
+                if (layer.hwnd == h) {
+                    if (!layer.seen) {
+                        layer.seen = true;
+                        --remaining;
+                    }
+                    isOwnLayer = true;
+                    break;
+                }
             }
-            if (IsWindowVisible(h) && shellSurface(h) && behindSurface(h))
+            if (isOwnLayer || !IsWindowVisible(h))
+                continue;
+            RECT area{};
+            if (!visibleSurface(h, area))
+                continue;
+            bool overlapsShadeBelow = false;
+            for (const auto &layer : layers) {
+                RECT overlap{};
+                if (!layer.seen && IntersectRect(&overlap, &area, &layer.rect)) {
+                    overlapsShadeBelow = true;
+                    break;
+                }
+            }
+            if (overlapsShadeBelow && shellSurface(h))
                 return true;
         }
         return false;
