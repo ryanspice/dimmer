@@ -26,13 +26,18 @@ constexpr Box full[Count] = {{},
                               {242, 347, 104, 38},
                               {18, 429, 172, 36},
                               {202, 429, 144, 36}};
-enum Part { Logo, Title, Badge, Selector, Backlight, PaperWhite, Extra, Presets, StatusRow, Linking, Reset, Dots, SliderTitles, Parts };
+enum Part { Logo, Title, Badge, Selector, Backlight, PaperWhite, Extra, Presets, StatusRow, Linking, Reset, Dots, SliderTitles, SliderPercentages, Parts };
 constexpr int slimMask = (1 << Logo) | (1 << Title) | (1 << Badge) | (1 << Presets) |
                          (1 << StatusRow) | (1 << Linking) | (1 << Reset);
 inline int hidden = 0, normalMask = 0, noteY = 390;
 inline bool mono = false, slim = false;
 inline bool shown(Part part) { return !(hidden & (1 << part)); }
+inline int sliderSpan() { return !shown(SliderTitles) && shown(SliderPercentages) ? 218 : 308; }
 inline Box boxes[Count]{};
+inline bool valueHit(Control c, int x, int y) {
+    return shown(SliderPercentages) &&
+           (shown(SliderTitles) ? x >= 250 && y < boxes[c].y + 28 : x >= 264);
+}
 inline void layout(bool available, bool important = false, bool editOffset = false) {
     std::copy_n(full, Count, boxes);
     bool compact = !shown(Logo) && !shown(Title) && !shown(Badge);
@@ -55,8 +60,8 @@ inline void layout(bool available, bool important = false, bool editOffset = fal
     auto row = [&](Control c, bool show) {
         if (show) {
             boxes[c].y = y;
-            boxes[c].h = shown(SliderTitles) ? 61 : 40;
-            y += shown(SliderTitles) ? 72 : 44;
+            boxes[c].h = shown(SliderTitles) ? 61 : (shown(SliderPercentages) ? 40 : 32);
+            y += boxes[c].h + (shown(SliderTitles) ? 11 : 4);
         } else
             boxes[c] = {};
     };
@@ -106,7 +111,7 @@ inline Control hit(int x, int y) {
     return None;
 }
 inline int sliderValue(int x, int maximum) {
-    int span = shown(SliderTitles) ? 308 : 218;
+    int span = sliderSpan();
     return std::clamp(((x - 28) * maximum + span / 2) / span, 0, maximum);
 }
 constexpr DWORD ink = 0xfff3f5f8, muted = 0xffaab5c4, base = 0xff171b23, surface = 0xff242b36,
@@ -222,14 +227,15 @@ inline void render(Graphics &g, const View &v, float scale, bool backdrop = fals
         bool titles = shown(SliderTitles);
         if (titles)
             label(g, title, {24, b.y, 190, 25}, 15, ink);
-        auto level = value < 0 ? wstring(L"Unavailable") : to_wstring(value) + L"%";
-        if (!titles && value < 0)
-            level = L"—";
-        if (titles && c == WhiteLevel && value >= 0)
-            level += L" · " + to_wstring(80 + 4 * value) + L" nits";
-        label(g, level, {184, b.y + (titles ? 0 : 7), 156, 25}, 15, value < 0 ? muted : tint, true, StringAlignmentFar);
-        int y = b.y + (titles ? 44 : 20);
-        int span = titles ? 308 : 218;
+        if (shown(SliderPercentages) || (titles && value < 0)) {
+            auto level = value < 0 ? wstring(titles ? L"Unavailable" : L"—") : to_wstring(value) + L"%";
+            if (titles && c == WhiteLevel && value >= 0)
+                level += L" · " + to_wstring(80 + 4 * value) + L" nits";
+            label(g, level, {184, b.y + (titles ? 0 : 7), 156, 25}, 15,
+                  value < 0 ? muted : tint, true, StringAlignmentFar);
+        }
+        int y = b.y + (titles ? 44 : b.h / 2);
+        int span = sliderSpan();
         capsule(g, {28, y - 3, span, 6}, 3, raised);
         if (value < 0)
             return;

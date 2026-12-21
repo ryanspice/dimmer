@@ -16,6 +16,7 @@
 #include <shlobj.h>
 #include <wtsapi32.h>
 #include "menu.hpp"
+#include "settings.hpp"
 
 namespace {
 constexpr UINT trayEvent = WM_APP + 1;
@@ -161,19 +162,17 @@ void save(const wchar_t *key, int n) {
     if (!WritePrivateProfileString(L"Dimmer", key, to_wstring(n).c_str(), ini.c_str()))
         message = L"Could not save preferences";
 }
-void settingsPath(bool create = false, const wstring &exe = executablePath()) {
-    ini = exe.substr(0, exe.rfind(L'\\') + 1) + L"DimmerNative.ini";
-    if (GetFileAttributes(ini.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        wchar_t path[MAX_PATH]{};
-        if (FAILED(SHGetFolderPath(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, path))) {
-            ini.clear();
+void settingsPath(bool create = false, const wstring &exe = executablePath(),
+                  const wstring &folder = selfTest ? wstring{} : storage::configuredFolder()) {
+    if (!folder.empty()) {
+        ini = storage::fileIn(folder);
+        if (storage::usable(ini))
             return;
-        }
-        ini = wstring(path) + L"\\DimmerNative";
-        if (create)
-            CreateDirectory(ini.c_str(), nullptr);
-        ini += L"\\settings.ini";
+        message = L"Settings folder unavailable. Using local settings.";
     }
+    ini = exe.substr(0, exe.rfind(L'\\') + 1) + L"DimmerNative.ini";
+    if (GetFileAttributes(ini.c_str()) == INVALID_FILE_ATTRIBUTES)
+        ini = storage::fileIn(storage::localFolder(create));
 }
 void preferences(const wstring &exe = executablePath()) {
     settingsPath(true, exe);
@@ -218,7 +217,7 @@ void preferences(const wstring &exe = executablePath()) {
         times[2] = 22;
     }
 }
-bool sampling = false, editOffset = false;
+bool sampling = false, sampleAgain = false, editOffset = false;
 bool follows(const Display &d) {
     return d.follow && !d.clone && !d.instance.empty();
 }
@@ -310,7 +309,10 @@ bool logEnabled = false;
 void displayEvent(const char *reason) {
     if (!logEnabled || ini.empty())
         return;
-    auto path = std::filesystem::path(ini).parent_path() / L"display-events.log";
+    static const auto logs = storage::localFolder(true);
+    if (logs.empty())
+        return;
+    auto path = std::filesystem::path(logs) / L"display-events.log";
     std::error_code ec;
     auto size = std::filesystem::file_size(path, ec);
     std::ofstream file(path, (!ec && size > 262144) ? std::ios::trunc : std::ios::app);
@@ -348,7 +350,7 @@ void invalidateInventory() {
     lastDragSample = -1;
     if (GetCapture() == window)
         ReleaseCapture();
-    sampling = false;
+    sampling = sampleAgain = false;
     scanning = true;
     requests.clear();
     worker.cancel(++generation);
@@ -360,7 +362,7 @@ void rescan() {
         ReleaseCapture();
     dragging = None;
     lastDragSample = -1;
-    sampling = false;
+    sampling = sampleAgain = false;
     scanning = true;
     requests.clear();
     cancelPending();
@@ -479,6 +481,12 @@ void complete(Job &j) {
         return;
     if (j.sample) {
         sampling = false;
+        bool pendingEvent = sampleAgain;
+        if (pendingEvent) {
+            sampleAgain = false;
+            if (brightnessNotify && !locked)
+                SetTimer(window, 20, 80, nullptr);
+        }
         if (locked || scanning || !paused.empty() || j.serial != serial || dragging != None)
             return;
         bool changed = false;
@@ -491,7 +499,7 @@ void complete(Job &j) {
                     changed = true;
                 }
         if (changed) {
-            if (!j.fromBrightnessEvent)
+            if (!j.fromBrightnessEvent && !pendingEvent)
                 SetTimer(window, 13, followTimerInterval(true, false), nullptr);
             apply();
         }
@@ -619,16 +627,22 @@ void writeLevel(Display &d, Channel c, int n, unsigned ticket = 0) {
     accept(job, ticket);
     worker.submit(std::move(job));
 }
+void resumePaused() {
+    if (paused.empty())
+        return;
+    levels.swap(paused);
+    paused.clear();
+    if (profiles || schedule || autoIdle)
+        SetTimer(window, 4, 100, nullptr);
+}
 void adjust(Control control, int n, bool all = false) {
     message.clear();
     if (screens.empty() || locked)
         return;
     if (control == WhiteLevel && !all && !view.linked && screens[selected].range[Sdr].value < 0)
         return;
-    if (control == Shade && !paused.empty()) {
-        levels.swap(paused);
-        paused.clear();
-    }
+    if (control == Shade)
+        resumePaused();
     if (control != Shade && scanning) {
         message = L"Reading displays. Try again shortly.";
         paint();
@@ -647,7 +661,6 @@ void adjust(Control control, int n, bool all = false) {
         }
     if (control == Shade) {
         remember();
-        paused.clear();
         apply();
     }
     paint();
@@ -655,10 +668,7 @@ void adjust(Control control, int n, bool all = false) {
 void preset(int i, bool all = false) {
     if (locked || scanning || screens.empty())
         return;
-    if (!paused.empty()) {
-        levels.swap(paused);
-        paused.clear();
-    }
+    resumePaused();
     auto index = to_wstring(i);
     for (auto &d : screens)
         if (all || view.linked || &d == &screens[selected]) {
@@ -669,7 +679,6 @@ void preset(int i, bool all = false) {
             levels[d.key] = std::clamp(shade, 0, 75);
             writeLevel(d, Light, light);
         }
-    paused.clear();
     if (profile < 0)
         remember();
     apply();
@@ -677,9 +686,7 @@ void preset(int i, bool all = false) {
 void clearShade() {
     for (auto &d : screens)
         setFollow(d, false);
-    for (auto &[key, n] : paused)
-        levels[key] = 0;
-    paused.clear();
+    resumePaused();
     for (auto &[key, n] : levels)
         n = 0;
     for (auto &[key, n] : savedShade)
@@ -964,6 +971,7 @@ void bindKeys() {
     }
 }
 void stopWheel();
+enum StorageCommand { OpenFolder = 16, ChooseFolder, DefaultFolder };
 enum AppearanceCommand { SlimMode = 80, MonoIcon, ResetAppearance, SelectDisplay, ToggleLink, FirstPart };
 static_assert(SlimMode > 70 && int(FirstPart) + int(Parts) <= 100);
 bool leadingRepair = false, deferredRepair = false, hookFallback = false;
@@ -985,6 +993,46 @@ void finishMenu() {
     if (deferredRepair) {
         deferredRepair = false;
         requestRepair();
+    }
+}
+void changeSettingsFolder(bool reset) {
+    auto notice = [](const wchar_t *text) {
+        MessageBoxW(window, text, L"Dimmer settings", MB_OK | MB_ICONINFORMATION);
+    };
+    if (reset) {
+        notice(storage::selectFolder(L"") ? L"Restart Dimmer to use your original portable or local settings."
+                                          : L"Could not reset the settings location.");
+        return;
+    }
+    auto folder = storage::pick(window);
+    if (folder.empty())
+        return;
+    auto target = storage::fileIn(folder);
+    if (target.empty()) {
+        notice(L"Choose a shorter folder path.");
+        return;
+    }
+    bool exists = GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (exists) {
+        if (MessageBoxW(window, L"Use the existing settings.ini on next launch? Only use settings you trust.",
+                        L"Dimmer settings", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
+            return;
+    } else {
+        persist();
+        if (!storage::seed(ini, target)) {
+            notice(L"Could not copy settings. The current location is unchanged.");
+            return;
+        }
+    }
+    if (!storage::usable(target) || !storage::selectFolder(folder)) {
+        notice(L"Could not switch settings folders. The current location is unchanged.");
+        return;
+    }
+    if (exists)
+        notice(L"Restart Dimmer to load the selected settings.");
+    else {
+        ini = target;
+        notice(L"Dimmer now saves here. Your original settings were kept.");
     }
 }
 void menu(bool devices) {
@@ -1019,7 +1067,7 @@ void menu(bool devices) {
         AppendMenu(appearance, MF_SEPARATOR, 0, nullptr);
         const wchar_t *names[Parts] = {L"Popup icon", L"Title", L"HDR / SDR button", L"Display selector",
             L"Brightness", L"SDR brightness when available", L"Extra dim", L"Presets",
-            L"Status line", L"Link displays", L"Clear dimming", L"Three-dot menu", L"Slider titles"};
+            L"Status line", L"Link displays", L"Clear dimming", L"Three-dot menu", L"Slider titles", L"Slider percentages"};
         for (int i = 0; i < Parts; ++i)
             option(FirstPart + i, names[i], shown(Part(i)));
         AppendMenu(appearance, MF_SEPARATOR, 0, nullptr);
@@ -1099,6 +1147,11 @@ void menu(bool devices) {
         add(9, L"Clear dimming");
         add(10, L"Turn displays off");
         sep();
+        HMENU storageMenu = CreatePopupMenu();
+        AppendMenu(storageMenu, MF_STRING, OpenFolder, L"Open current folder");
+        AppendMenu(storageMenu, MF_STRING, ChooseFolder, L"Choose folder…");
+        AppendMenu(storageMenu, MF_STRING, DefaultFolder, L"Use default on next launch");
+        AppendMenu(root, MF_POPUP, UINT_PTR(storageMenu), L"Settings location");
         add(76, L"About Dimmer Native");
         add(11, L"Exit Dimmer");
     }
@@ -1292,6 +1345,17 @@ void menu(bool devices) {
         shortcuts = !shortcuts;
         save(L"Shortcuts", shortcuts);
         bindKeys();
+        break;
+    case OpenFolder:
+        if (!ini.empty())
+            ShellExecuteW(window, L"open", std::filesystem::path(ini).parent_path().c_str(),
+                          nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case ChooseFolder:
+    case DefaultFolder:
+        menuOpen = true;
+        changeSettingsFolder(id == DefaultFolder);
+        finishMenu();
         break;
     case 76:
         openPanel(true);
@@ -1563,9 +1627,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     continue;
                 auto &d = screens[i];
                 if (c.action == cli::Dim) {
-                    if (!paused.empty())
-                        levels.swap(paused);
-                    paused.clear();
+                    resumePaused();
                     setFollow(d, false);
                     levels[d.key] = c.value;
                 } else if (c.action == cli::Vcp) {
@@ -1678,12 +1740,14 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (screens.empty() ||
                 (c != Shade && screens[selected].range[c == WhiteLevel ? Sdr : Light].value < 0))
                 return 0;
-            if (shown(SliderTitles) ? x >= 250 && y < boxes[c].y + 28 : x >= 264) {
+            if (valueHit(c, x, y)) {
                 editing = c;
                 view.focus = c;
                 paint();
                 return 0;
             }
+            if (shown(SliderTitles) && y < boxes[c].y + 28)
+                return 0;
             dragging = c;
             SetCapture(h);
             lastDragSample = sliderValue(x, c == Shade ? 75 : 100);
@@ -1784,12 +1848,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         if (control == Brightness)
                             writeLevel(d, Light, d.range[Light].value + delta);
                         else {
-                            if (!paused.empty())
-                                levels.swap(paused);
-                            int base = paused.empty() ? shadeFor(d) : levels[d.key];
+                            resumePaused();
+                            int base = shadeFor(d);
                             setFollow(d, false);
                             levels[d.key] = std::clamp(base + delta, 0, 75);
-                            paused.clear();
                             remember();
                         }
                     }
@@ -1922,7 +1984,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto &job : worker.take())
                 complete(job);
         if (wp == 13 || wp == 20) {
-            if (!sampleWindows(wp == 20) && wp == 20 && brightnessNotify)
+            // A second key press during WMI I/O needs one trailing read, not fast polling.
+            if (wp == 20 && sampling)
+                sampleAgain = true;
+            else if (!sampleWindows(wp == 20) && wp == 20 && brightnessNotify)
                 SetTimer(h, 13, followTimerInterval(true, false), nullptr);
         }
         if (wp == 10 && desktopEffect.enabled && !scanning && !locked && !menuOpen && dragging == None)
@@ -2202,17 +2267,21 @@ int check(bool overlay, bool verifyBacklight) {
         d.instance.clear();
     }
     levels.clear();
+    autoIdle = true;
+    KillTimer(window, 4);
     paused = {{screens[0].key, 5}, {screens[1].key, 0}};
     WritePrivateProfileString(L"Hotkeys", L"Target5", screens[0].key.c_str(), ini.c_str());
     SendMessage(window, WM_HOTKEY, 5, 0);
     expect(paused.empty() && levels.size() == 2 && levels[screens[0].key] == 0,
            "targeted hotkey retains paused peers");
+    expect(KillTimer(window, 4), "hotkey resume schedules automation");
     KillTimer(window, 8);
     levels.clear();
     paused = {{screens[0].key, 5}, {screens[1].key, 0}};
     step(Shade, -5);
     expect(paused.empty() && levels.size() == 2 && levels[screens[0].key] == 0,
            "shade step restores paused peers");
+    expect(KillTimer(window, 4), "slider resume schedules automation");
     KillTimer(window, 8);
     levels.clear();
 
@@ -2225,6 +2294,33 @@ int check(bool overlay, bool verifyBacklight) {
     preset(0);
     expect(paused.empty() && levels.contains(screens[1].key) && levels[L"disconnected"] == 37,
            "preset resumes paused peers and preserves disconnected shades");
+    expect(KillTimer(window, 4), "preset resume schedules automation");
+    paused = levels;
+    levels.clear();
+    cmd = {cli::Dim};
+    cmd.monitor = 1;
+    expect(deliver() && paused.empty() && KillTimer(window, 4), "CLI resume schedules automation");
+    autoIdle = false;
+    int originalHidden = hidden;
+    hidden = 1 << SliderPercentages;
+    layout(false);
+    SendMessage(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(300, boxes[Shade].y + 10));
+    expect(dragging == None && editing == None && levels[screens[0].key] == 0,
+           "hidden percentage title area does not change dimming");
+    hidden = originalHidden;
+    // A test sentinel enables the notification path without registering with Windows.
+    brightnessNotify = reinterpret_cast<HPOWERNOTIFY>(window);
+    KillTimer(window, 13);
+    KillTimer(window, 20);
+    sampling = true;
+    SendMessage(window, WM_TIMER, 20, 0);
+    expect(sampleAgain, "overlapping brightness event queues a trailing read");
+    Job pendingSample{generation, {}};
+    pendingSample.sample = pendingSample.fromBrightnessEvent = true;
+    complete(pendingSample);
+    expect(!sampling && !sampleAgain && KillTimer(window, 20) && !KillTimer(window, 13),
+           "brightness completion schedules trailing read without fast polling");
+    brightnessNotify = nullptr;
     KillTimer(window, 8);
     levels.clear();
 
@@ -2243,6 +2339,15 @@ int check(bool overlay, bool verifyBacklight) {
         preferences(testExe);
         expect(ini == portable && startMinutes[0] == 59 && times[2] == 23 && idleMinutes == 1,
                "portable INI takes precedence and clamps invalid values");
+        auto custom = storage::fileIn(dir.wstring());
+        expect(storage::seed(portable, custom) && !storage::seed(portable, custom),
+               "custom settings seed never overwrites an existing file");
+        settingsPath(false, testExe, dir.wstring());
+        expect(ini == custom && GetPrivateProfileInt(L"Dimmer", L"Minute0", 0, ini.c_str()) == 99,
+               "custom settings folder takes precedence and preserves values");
+        settingsPath(false, testExe, (dir / L"missing").wstring());
+        expect(ini == portable && !message.empty(), "missing custom settings fall back to portable");
+        message.clear();
         save(L"Hour1", 3);
         preferences(testExe);
         expect(boundary(0) == 420 && boundary(1) == 1080 && boundary(2) == 1320,
@@ -2389,6 +2494,7 @@ int check(bool overlay, bool verifyBacklight) {
         DestroyMenu(root);
         expect(ok, light ? "light dropdown" : "dark dropdown");
     }
+    CLSID png{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e}};
     bool valid = true;
     for (hidden = 0; hidden < (1 << Parts); ++hidden)
         for (bool available : {false, true}) {
@@ -2402,7 +2508,7 @@ int check(bool overlay, bool verifyBacklight) {
                     valid &= b.y >= 0 && b.y + b.h <= height && hit(b.x + b.w / 2, b.y + b.h / 2) == i;
             }
         }
-    expect(valid, "all 16384 appearance and SDR layouts have reachable visible controls");
+    expect(valid, "all 32768 appearance and SDR layouts have reachable visible controls");
     hidden = slimMask | (1 << Selector) | (1 << Dots) | (1 << SliderTitles) | (1 << Backlight);
     layout(false);
     layout(false, false, true);
@@ -2411,6 +2517,12 @@ int check(bool overlay, bool verifyBacklight) {
     layout(false);
     expect(height == 73 && hit(120, 30) == Shade && sliderValue(246, 75) == 75,
            "title-free single shade slider mapping");
+    expect(valueHit(Shade, 300, 30), "visible percentage accepts numeric entry");
+    hidden |= 1 << SliderPercentages;
+    layout(false);
+    expect(height == 65 && hit(336, 28) == Shade && !valueHit(Shade, 300, 28) &&
+               sliderValue(28, 100) == 0 && sliderValue(182, 100) == 50 && sliderValue(336, 75) == 75,
+           "bare slider reclaims the percentage column and keeps the full input range");
     {
         Bitmap compactTest(width, height);
         Graphics g(&compactTest);
@@ -2423,6 +2535,7 @@ int check(bool overlay, bool verifyBacklight) {
         render(g, demo, 1, false);
         compactTest.GetPixel(0, 0, &corner);
         expect(corner.GetAlpha() == 255, "opaque fallback when transparency disabled");
+        expect(compactTest.Save(L"Dimmer-bare.png", &png, nullptr) == Ok, "render bare slider");
     }
     expect(backdropType(autoMaterial, true, false) == 3 && backdropType(autoMaterial, false, false) == 1 &&
            backdropType(autoMaterial, true, true) == 1 && backdropType(0, true, true) == 3 &&
@@ -2464,7 +2577,6 @@ int check(bool overlay, bool verifyBacklight) {
         Graphics g(&bmp);
         render(g, view, 1);
     }
-    CLSID png{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e}};
     view.about = true;
     arrange();
     Bitmap credits(width, height);
@@ -2707,6 +2819,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     } else {
         preferences();
         logEnabled = true;
+        auto configured = storage::configuredFolder();
+        if (!configured.empty())
+            displayEvent(ini == storage::fileIn(configured) ? "settings-custom" : "settings-fallback");
         restartMsg = RegisterWindowMessage(L"TaskbarCreated");
         WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
         auto fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, shellEvent, 0, 0,
