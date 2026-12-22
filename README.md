@@ -1,6 +1,6 @@
 # Dimmer
 
-[![Windows v1.1.0](https://img.shields.io/badge/Windows-v1.1.0-7454bc)](https://github.com/ryanspice/dimmer/releases/tag/v1.1.0) · **[Download for Windows x64](https://github.com/ryanspice/dimmer/releases/download/v1.1.0/DimmerNative-1.1.0-x64-Setup.exe)** · [All tags](https://github.com/ryanspice/dimmer/tags) · [Source ZIP](https://github.com/ryanspice/dimmer/archive/refs/tags/v1.1.0.zip)
+[![Windows source v1.1.1](https://img.shields.io/badge/Windows_source-v1.1.1-7454bc)](native/README.md) · **[Windows x64 downloads](https://github.com/ryanspice/dimmer/releases/latest)** · [All tags](https://github.com/ryanspice/dimmer/tags) · [Main branch ZIP](https://github.com/ryanspice/dimmer/archive/refs/heads/main.zip)
 
 I bought a Surface Book with a broken backlight. The Windows brightness slider moved. The screen stayed bright.
 
@@ -9,6 +9,8 @@ I wanted the slider back and the taskbar to dim with everything else.
 From the tray, adjust each monitor, toggle HDR where supported, or use **Extra dim** when 0% is still too bright. On my Book I use **… → Extra dim follows Windows brightness**.
 
 <img src="docs/screenshots/dark.png" width="260" alt="Dark mode with HDR"> <img src="docs/screenshots/light.png" width="260" alt="Light mode"> <img src="docs/screenshots/slim.png" width="260" alt="Slim mode">
+
+If tray registration fails at startup or after a taskbar restart, Dimmer 1.1.1 lifts the shade, keeps your settings and tries again. [Check the local logs](native/README.md#tray-recovery-and-logs) if it keeps happening.
 
 Exit Dimmer before upgrading. The installer is unsigned. Choose **Start with Windows** to keep it in the tray.
 

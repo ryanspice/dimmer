@@ -1,4 +1,4 @@
-# Dimmer Native 1.1.0 for Windows
+# Dimmer Native 1.1.1 for Windows
 
 A standalone x64 Windows tray utility. The native build runs independently of the existing WinUI project. Use one dimming app at a time to avoid stacking shades. Exit other brightness schedulers before testing this one's schedule.
 
@@ -28,7 +28,7 @@ The effect applies across the desktop, so Dimmer uses the regular click-through 
 
 ## Install on Windows
 
-[Download the Windows x64 installer](https://github.com/ryanspice/dimmer/releases/download/v1.1.0/DimmerNative-1.1.0-x64-Setup.exe) or get the standalone executable and SHA-256 checksums from [the release](https://github.com/ryanspice/dimmer/releases/tag/v1.1.0). The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
+Get the installer, standalone executable and SHA-256 checksums from [Windows releases](https://github.com/ryanspice/dimmer/releases). Check the version on the release page or [build 1.1.1](#build-and-launch) from this source. The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
 
 ## Build and launch
 
@@ -66,7 +66,18 @@ The badge reports Windows HDR state on the selected output. **Brightness** adjus
 
 Opening the panel, Windows settings changes and a 15-second timer check active paths and HDR without DDC writes. The app rescans after device changes, unlock and resume. Failed queries and missing displays trigger retries at 1, 3, 10, 30 and then 60 seconds. Newly connected displays with no initial hardware reading get three early retries. The app checks active monitor identities before writes and skips ambiguous mirrors. A disconnected display can acquire a new ID on a different port.
 
-The local `%LOCALAPPDATA%\DimmerNative\display-events.log` stores UTC inventory and mode events, display counts, path availability, white levels and error codes. It starts over after 256 KiB. No serial numbers or window titles are recorded.
+## Tray recovery and logs
+
+If Dimmer cannot register its icon at startup or after a taskbar restart, Dimmer lifts the shade and keeps your saved levels. It retries after 1, 2, 4, 8 and 16 seconds, then every 30 seconds. When the icon comes back, Dimmer reapplies the shade. To quit while the icon is missing, reopen Dimmer, right-click the panel and choose **Exit Dimmer**.
+
+Press **Win + R**, enter `%LOCALAPPDATA%\DimmerNative` and open the log that matches the problem. Both logs use UTC and stay on this PC even when settings are in OneDrive.
+
+- **Missing icon or unexpected exit** — In `lifecycle.log`, look for `start-tray` or `start-panel`, then `tray-ready`. On the sixth failed attempt, `tray-retrying-30s` marks the slower retry interval and repeats every 30 minutes while retries continue. Dimmer can briefly show a notice without taking focus.
+- **Missing monitor or HDR control** — In `display-events.log`, check the display count, active paths, white levels and error codes. The log starts over at 256 KiB and omits serial numbers and window titles.
+
+For an unexpected exit, compare entries with the same process ID (`pid`). A normal shutdown ends with `event=exit detail=0`. If that line is missing, check **Event Viewer → Windows Logs → Application** at the same time. A missing entry alone cannot distinguish a crash from a forced stop or interrupted shutdown. A drop in `uptime_ms` between launches indicates Windows restarted.
+
+The lifecycle log rotates at 256 KiB and keeps one backup (`lifecycle.log.1`). If a reader locks the backup, the current log can grow to 512 KiB. Writes then pause until rotation succeeds.
 
 ## Presets and automation
 

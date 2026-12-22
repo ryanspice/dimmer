@@ -45,4 +45,4 @@ jobs:
         run: |
           ./native/build.ps1
           $version = (Get-Item bin/native/DimmerNative.exe).VersionInfo.ProductVersion
-          if ($version -ne '1.1.0') { throw "Unexpected Dimmer Native version $version" }
+          if ($version -ne '1.1.1') { throw "Unexpected Dimmer Native version $version" }

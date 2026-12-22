@@ -17,6 +17,7 @@
 #include <wtsapi32.h>
 #include "menu.hpp"
 #include "settings.hpp"
+#include "lifecycle.hpp"
 
 namespace {
 constexpr UINT trayEvent = WM_APP + 1;
@@ -28,6 +29,7 @@ Worker worker;
 Shades shades;
 DesktopEffect desktopEffect;
 bool selfTest = false;
+unsigned trayFailures = 0;
 vector<Display> screens;
 std::map<wstring, int> levels, paused;
 std::map<std::pair<wstring, Channel>, unsigned> requests;
@@ -269,7 +271,7 @@ bool releaseEffect() {
 }
 void apply() {
     KillTimer(window, 19);
-    if (locked) {
+    if (locked || trayFailures) {
         releaseEffect();
         shades.clear();
         return;
@@ -895,7 +897,9 @@ void shadePanel(Graphics &g, int w, int h, COLORREF tint, BYTE opacity) {
 }
 void arrange() {
     refreshView();
-    layout(view.white >= 0, editing != None || !message.empty(), editOffset && view.following);
+    if (trayFailures && editing == None)
+        view.note = L"Tray unavailable. Retrying… Right-click for Exit.";
+    layout(view.white >= 0, trayFailures || editing != None || !message.empty(), editOffset && view.following);
     if (view.about) {
         std::fill_n(boxes, Count, Box{});
         boxes[AboutBack] = {18, 310, 328, 38};
@@ -1361,6 +1365,7 @@ void menu(bool devices) {
         openPanel(true);
         break;
     case 11:
+        lifecycle::record("menu-exit");
         PostMessage(window, WM_CLOSE, 0, 0);
         break;
     }
@@ -1471,10 +1476,50 @@ bool registerTray() {
     tray.uCallbackMessage = trayEvent;
     tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     wcscpy_s(tray.szTip, L"Dimmer · Brightness and extra dim");
-    if (!Shell_NotifyIcon(NIM_ADD, &tray))
+    if (!Shell_NotifyIcon(NIM_ADD, &tray) && !Shell_NotifyIcon(NIM_MODIFY, &tray))
         return false;
     tray.uVersion = NOTIFYICON_VERSION_4;
-    return Shell_NotifyIcon(NIM_SETVERSION, &tray);
+    if (Shell_NotifyIcon(NIM_SETVERSION, &tray))
+        return true;
+    Shell_NotifyIcon(NIM_DELETE, &tray);
+    return false;
+}
+constexpr UINT trayRetryDelay(unsigned failures) {
+    return std::min(30000u, 1000u << std::min(5u, failures - 1));
+}
+void handleTrayResult(bool registered) {
+    KillTimer(window, 5);
+    if (registered) {
+        lifecycle::record("tray-ready", trayFailures);
+        if (trayFailures) {
+            trayFailures = 0;
+            if (IsWindowVisible(window))
+                place(false);
+            apply();
+            paint();
+        }
+        return;
+    }
+    // Leave saved levels intact, but never strand a user behind a dark overlay.
+    if (!trayFailures) {
+        releaseEffect();
+        shades.clear();
+    }
+    ++trayFailures;
+    if (trayFailures == 6 || (trayFailures > 6 && (trayFailures - 6) % 60 == 0))
+        lifecycle::record("tray-retrying-30s", trayFailures);
+    if (trayFailures == 6 && !selfTest && !locked && !menuOpen && !IsWindowVisible(window)) {
+        view.about = false;
+        place(false);
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        SetTimer(window, 7, 10000, nullptr);
+    }
+    if (trayFailures <= 5)
+        lifecycle::record("tray-unavailable", trayFailures);
+    if (!SetTimer(window, 5, trayRetryDelay(trayFailures), nullptr)) {
+        lifecycle::record("tray-timer-failed");
+        PostQuitMessage(1);
+    }
 }
 // Listen only while the panel is visible or the icon is being hovered.
 // Explorer may handle taskbar clicks without changing the foreground window.
@@ -1566,8 +1611,8 @@ void CALLBACK shellEvent(HWINEVENTHOOK, DWORD event, HWND h, LONG object, LONG, 
 }
 LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (restartMsg && msg == restartMsg) {
-        if (!registerTray())
-            SetTimer(h, 5, 2000, nullptr);
+        lifecycle::record("taskbar-created");
+        handleTrayResult(registerTray());
         SetTimer(h, 2, 450, nullptr);
         return 0;
     }
@@ -1927,6 +1972,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (material == autoMaterial && (wp == PBT_APMPOWERSTATUSCHANGE || wp == PBT_APMRESUMEAUTOMATIC))
             updateTheme();
         if (wp == PBT_APMSUSPEND) {
+            lifecycle::record("suspend");
             if (brightnessNotify) {
                 UnregisterPowerSettingNotification(brightnessNotify);
                 brightnessNotify = nullptr;
@@ -1937,12 +1983,14 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             invalidateInventory();
         }
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+            lifecycle::record("resume");
             SetTimer(h, 2, 750, nullptr);
             timers();
         }
         return TRUE;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) {
+            lifecycle::record("lock");
             locked = true;
             invalidateInventory();
             stopWheel();
@@ -1951,6 +1999,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             ShowWindow(h, SW_HIDE);
         }
         if (wp == WTS_SESSION_UNLOCK) {
+            lifecycle::record("unlock");
             locked = false;
             rescan();
         }
@@ -2029,18 +2078,19 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             tick();
             timers();
         }
-        if (wp == 5 && !registerTray()) {
-            clearShade();
-            PostQuitMessage(1);
-        }
+        if (wp == 5 && trayFailures)
+            handleTrayResult(registerTray());
         return 0;
     case WM_ENDSESSION:
         if (!wp)
             return 0;
         releaseEffect();
         persist();
-        [[fallthrough]];
+        lifecycle::record("session-end", DWORD(lp));
+        PostQuitMessage(0);
+        return 0;
     case WM_CLOSE:
+        lifecycle::record("close");
         PostQuitMessage(0);
         return 0;
     }
@@ -2611,6 +2661,20 @@ int check(bool overlay, bool verifyBacklight) {
         if (shades.transparentTest)
             out << "Transparent test only. No visible shade.\n";
         expect(registerTray(), "tray registration");
+        expect(registerTray(), "repeat tray registration");
+        auto beforeLoss = levels;
+        handleTrayResult(false);
+        handleTrayResult(false);
+        expect(trayFailures == 2 && levels == beforeLoss && shades.windows.empty(),
+               "repeated tray failure preserves levels and releases overlays");
+        bool backoff = trayRetryDelay(1) == 1000 && trayRetryDelay(2) == 2000;
+        for (UINT delay : {4000u, 8000u, 16000u, 30000u, 30000u}) {
+            handleTrayResult(false);
+            backoff &= trayRetryDelay(trayFailures) == delay;
+        }
+        expect(backoff && trayFailures == 7 && levels == beforeLoss, "tray backoff caps without losing levels");
+        SendMessage(window, WM_TIMER, 5, 0);
+        expect(!trayFailures && levels == beforeLoss, "tray retry restores access without resetting levels");
         NOTIFYICONIDENTIFIER id{sizeof(id), window, 1};
         RECT rect{};
         expect(SUCCEEDED(Shell_NotifyIconGetRect(&id, &rect)), "Explorer icon rectangle");
@@ -2783,28 +2847,34 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     selfTest = testing;
     if (!testing) {
         HANDLE singleton = CreateMutex(nullptr, FALSE, L"Local\\Canopy.Dimmer.Native");
-        if (!singleton || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (!singleton) {
+            DWORD error = GetLastError();
+            lifecycle::start(command == L"--tray");
+            return lifecycle::failure("mutex-failed", error);
+        }
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
             if (HWND h = FindWindow(className, nullptr))
                 PostMessage(h, trayEvent, 0, MAKELPARAM(NIN_SELECT, 1));
             return 0;
         }
+        lifecycle::start(command == L"--tray");
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     GdiplusStartupInput input;
     ULONG_PTR token{};
-    if (GdiplusStartup(&token, &input, nullptr) != Ok)
-        return 1;
+    if (auto status = GdiplusStartup(&token, &input, nullptr); status != Ok)
+        return lifecycle::failure("gdiplus-failed", DWORD(status));
     WNDCLASS cls{};
     cls.lpfnWndProc = proc;
     cls.hInstance = instance;
     cls.lpszClassName = testing ? L"Canopy.Dimmer.Check" : className;
     cls.hCursor = LoadCursor(nullptr, IDC_ARROW);
     if (!RegisterClass(&cls))
-        return 1;
+        return lifecycle::failure("class-failed", GetLastError());
     window = CreateWindowEx(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.lpszClassName, L"Dimmer", WS_POPUP, 0, 0,
                             width, height, nullptr, nullptr, instance, nullptr);
     if (!window)
-        return 1;
+        return lifecycle::failure("window-failed", GetLastError());
     DWORD rounded = 2;
     DwmSetWindowAttribute(window, 33, &rounded, sizeof(rounded));
     tray.hIcon = icon();
@@ -2813,9 +2883,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         shades.transparentTest = command == L"--check-transparent";
         result =
             check(shades.transparentTest || command == L"--check-overlay", command == L"--check-backlight");
-    } else if (!registerTray()) {
-        MessageBox(nullptr, L"Explorer could not register the tray icon.", L"Dimmer", MB_ICONERROR);
-        result = 1;
     } else {
         preferences();
         logEnabled = true;
@@ -2823,7 +2890,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (!configured.empty())
             displayEvent(ini == storage::fileIn(configured) ? "settings-custom" : "settings-fallback");
         restartMsg = RegisterWindowMessage(L"TaskbarCreated");
-        WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        if (!restartMsg)
+            lifecycle::record("taskbar-message-failed", GetLastError());
+        handleTrayResult(registerTray());
+        if (!WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION))
+            lifecycle::record("session-notify-failed", GetLastError());
         auto fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, shellEvent, 0, 0,
                                   WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         auto shellShow = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, shellEvent, 0, 0,
@@ -2846,14 +2917,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (wcscmp(args, L"--tray"))
             openPanel();
         MSG msg{};
-        while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        lifecycle::record("ready");
+        BOOL received;
+        while ((received = GetMessage(&msg, nullptr, 0, 0)) > 0) {
             TranslateMessage(&msg);
             DispatchMessage(&msg);
             if (worker.needsDrain())
                 for (auto &job : worker.take())
                     complete(job);
         }
-        result = int(msg.wParam);
+        if (received < 0)
+            lifecycle::record("message-loop-failed", GetLastError());
+        result = received < 0 ? 1 : int(msg.wParam);
+        lifecycle::record("stopping", DWORD(result));
         stopWheel();
         if (brightnessNotify) {
             UnregisterPowerSettingNotification(brightnessNotify);
@@ -2882,5 +2958,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     DestroyIcon(tray.hIcon);
     GdiplusShutdown(token);
     CoUninitialize();
+    lifecycle::record("exit", DWORD(result));
     return result;
 }

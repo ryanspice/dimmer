@@ -1,6 +1,6 @@
 # Dimmer desktop builds
 
-The Windows tray application includes hardware controls, HDR on supported paths, automation and per-display shades. See the [Windows guide](../README.md) for the standalone build, controls and test modes. The native Windows target uses Win32 with GDI+ and DWM. Target Windows 10 22H2 or Windows 11 x64 with a current Windows SDK. HDR features depend on the display driver and OS build.
+The Windows tray application includes hardware controls, HDR on supported paths, automation and per-display shades. See the [Windows guide](../README.md) for the standalone build, controls and test modes. [Tray recovery and local logs](../README.md#tray-recovery-and-logs) are available on Windows starting with 1.1.1. The native Windows target uses Win32 with GDI+ and DWM. Target Windows 10 22H2 or Windows 11 x64 with a current Windows SDK. HDR features depend on the display driver and OS build.
 
 The macOS and Linux previews provide software dimming across all screens, Pause, Resume and Clear. Both start at zero, cap dimming at 75%, leave mouse input available underneath the shade, and recreate overlays when screens change. Quitting removes the shades. Hardware brightness, Windows brightness following, HDR, saved presets, per-display settings and the Windows appearance menu are Windows-only.
 
