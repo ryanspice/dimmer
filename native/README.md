@@ -72,12 +72,12 @@ If Dimmer cannot register its icon at startup or after a taskbar restart, Dimmer
 
 Press **Win + R**, enter `%LOCALAPPDATA%\DimmerNative` and open the log that matches the problem. Both logs use UTC and stay on this PC even when settings are in OneDrive.
 
-- **Missing icon or unexpected exit** — In `lifecycle.log`, look for `start-tray` or `start-panel`, then `tray-ready`. On the sixth failed attempt, `tray-retrying-30s` marks the slower retry interval and repeats every 30 minutes while retries continue. Dimmer can briefly show a notice without taking focus.
+- **Missing icon or unexpected exit** — In `lifecycle.log`, look for `start-tray` or `start-panel`, then `tray-ready`. On the sixth failed attempt, `tray-retrying-30s` marks the slower retry interval and repeats every 30 minutes while retries continue. An open panel shows the warning. Otherwise, Dimmer can show a ten-second notice without taking focus. Recovery dismisses the notice unless you activated the panel.
 - **Missing monitor or HDR control** — In `display-events.log`, check the display count, active paths, white levels and error codes. The log starts over at 256 KiB and omits serial numbers and window titles.
 
 For an unexpected exit, compare entries with the same process ID (`pid`). A normal shutdown ends with `event=exit detail=0`. If that line is missing, check **Event Viewer → Windows Logs → Application** at the same time. A missing entry alone cannot distinguish a crash from a forced stop or interrupted shutdown. A drop in `uptime_ms` between launches indicates Windows restarted.
 
-The lifecycle log rotates at 256 KiB and keeps one backup (`lifecycle.log.1`). If a reader locks the backup, the current log can grow to 512 KiB. Writes then pause until rotation succeeds.
+The lifecycle log rotates at 256 KiB and keeps one backup (`lifecycle.log.1`). If a reader locks the backup, the current log can grow to 512 KiB. Writes then pause until rotation succeeds. The next successful entry in the same process reports how many entries were missed in `skipped`.
 
 ## Presets and automation
 

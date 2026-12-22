@@ -1487,12 +1487,23 @@ bool registerTray() {
 constexpr UINT trayRetryDelay(unsigned failures) {
     return std::min(30000u, 1000u << std::min(5u, failures - 1));
 }
+constexpr UINT_PTR trayNoticeTimer = 21;
+bool trayNotice = false;
+void cancelTrayNotice(bool dismiss) {
+    if (!trayNotice)
+        return;
+    trayNotice = false;
+    KillTimer(window, trayNoticeTimer);
+    if (dismiss && GetForegroundWindow() != window && !menuOpen)
+        ShowWindow(window, SW_HIDE);
+}
 void handleTrayResult(bool registered) {
     KillTimer(window, 5);
     if (registered) {
         lifecycle::record("tray-ready", trayFailures);
         if (trayFailures) {
             trayFailures = 0;
+            cancelTrayNotice(true);
             if (IsWindowVisible(window))
                 place(false);
             apply();
@@ -1506,13 +1517,17 @@ void handleTrayResult(bool registered) {
         shades.clear();
     }
     ++trayFailures;
+    if (trayFailures == 1)
+        paint();
     if (trayFailures == 6 || (trayFailures > 6 && (trayFailures - 6) % 60 == 0))
         lifecycle::record("tray-retrying-30s", trayFailures);
     if (trayFailures == 6 && !selfTest && !locked && !menuOpen && !IsWindowVisible(window)) {
         view.about = false;
         place(false);
         ShowWindow(window, SW_SHOWNOACTIVATE);
-        SetTimer(window, 7, 10000, nullptr);
+        trayNotice = true;
+        if (!SetTimer(window, trayNoticeTimer, 10000, nullptr))
+            cancelTrayNotice(true);
     }
     if (trayFailures <= 5)
         lifecycle::record("tray-unavailable", trayFailures);
@@ -1744,6 +1759,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     case WM_SHOWWINDOW:
         if (!wp) {
+            cancelTrayNotice(false);
             view.about = false;
             KillTimer(h, 14);
             motionStart = 0;
@@ -1753,6 +1769,8 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             endEntry();
         break;
     case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE)
+            cancelTrayNotice(false);
         if (LOWORD(wp) == WA_INACTIVE && !menuOpen)
             dismissPanel();
         return 0;
@@ -2005,6 +2023,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_TIMER:
+        if (wp == trayNoticeTimer) {
+            cancelTrayNotice(true);
+            return 0;
+        }
         if (wp == 14) {
             if (motionStart && IsWindowVisible(h)) {
                 double left = std::max(0.0, 1.0 - (GetTickCount64() - motionStart) / 140.0);
@@ -2673,7 +2695,12 @@ int check(bool overlay, bool verifyBacklight) {
             backoff &= trayRetryDelay(trayFailures) == delay;
         }
         expect(backoff && trayFailures == 7 && levels == beforeLoss, "tray backoff caps without losing levels");
+        SetWindowPos(window, nullptr, -30000, -30000, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        trayNotice = true;
+        SetTimer(window, trayNoticeTimer, 10000, nullptr);
         SendMessage(window, WM_TIMER, 5, 0);
+        expect(!trayNotice && !IsWindowVisible(window), "tray recovery dismisses temporary notice");
         expect(!trayFailures && levels == beforeLoss, "tray retry restores access without resetting levels");
         NOTIFYICONIDENTIFIER id{sizeof(id), window, 1};
         RECT rect{};
@@ -2690,6 +2717,8 @@ int check(bool overlay, bool verifyBacklight) {
         // Exercise a visible but off-screen, non-activating panel. No simulated system input.
         SetWindowPos(window, nullptr, -30000, -30000, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
         ShowWindow(window, SW_SHOWNOACTIVATE);
+        SendMessage(window, WM_TIMER, trayNoticeTimer, 0);
+        expect(IsWindowVisible(window), "stale notice timer leaves user panel open");
         recordFocus("show");
         RECT popup{};
         GetWindowRect(window, &popup);
