@@ -9,7 +9,7 @@ $cases = @(
     @{ Args = $mode; Expected = 0 },
     @{ Args = '--List'; Expected = 0 },
     @{ Args = '--MonitorNum=0 --Set=0'; Expected = 2 },
-    @{ Args = '--All --Dim=76'; Expected = 2 },
+    @{ Args = '--All --Dim=91'; Expected = 2 },
     @{ Args = '--MonitorID=X --VCP=256:0'; Expected = 2 },
     @{ Args = '--Overlay --Panel'; Expected = 2 },
     @{ Args = '--List --Panel'; Expected = 2 }

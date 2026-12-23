@@ -1,5 +1,7 @@
 #pragma once
 #include "hardware.hpp"
+#include "commands.hpp"
+#include <cmath>
 #include <map>
 #include <dwmapi.h>
 
@@ -89,9 +91,16 @@ inline bool visibleSurface(HWND h, RECT &area) {
     return IsWindowVisible(h) && !IsIconic(h) && GetWindowRect(h, &area) && !IsRectEmpty(&area) &&
            (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) || !cloaked);
 }
+// HDR output blends layers in another color space, so a black layer leaves more light than it does in
+// SDR. Given the fraction a layer lets through, return the matching scale for sRGB values.
+// Fitted to within 1% of captures on Windows 11 build 26300.
+inline double hdrScale(double k) {
+    double light = k * (.174 + k * (.691 + k * .135));
+    return light > .0031308 ? 1.055 * std::pow(light, 1 / 2.4) - .055 : 12.92 * light;
+}
 struct Shades {
     COLORREF tint{};
-    bool transparentTest = false;
+    bool transparentTest = false, failTest = false;
     static LRESULT CALLBACK paintLayer(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg != WM_PAINT)
             return DefWindowProc(h, msg, wp, lp);
@@ -130,6 +139,10 @@ struct Shades {
     }
     bool apply(const vector<Display> &screens, const std::map<wstring, int> &levels, bool includeBar,
                HWND panel) {
+        if (failTest) {
+            clear();
+            return false;
+        }
         std::map<wstring, bool> keep;
         bool stackChanged = false;
         for (const auto &d : screens) {
@@ -153,7 +166,7 @@ struct Shades {
                 InvalidateRect(h, nullptr, FALSE);
                 st.tint = tint;
             }
-            BYTE alpha = transparentTest ? 0 : BYTE((std::clamp(it->second, 0, 75) * 255 + 50) / 100);
+            BYTE alpha = transparentTest ? 0 : BYTE((std::clamp(it->second, 0, maxShade) * 255 + 50) / 100);
             if (!st.shown || st.alpha != alpha) {
                 if (!SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA)) {
                     clear();

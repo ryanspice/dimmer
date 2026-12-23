@@ -38,8 +38,12 @@ inline bool usable(const wstring &path) {
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE)
         return false;
+    // An online-only file opens even when its contents cannot be downloaded yet.
+    BYTE first{};
+    DWORD count{};
+    bool readable = ReadFile(h, &first, 1, &count, nullptr) != FALSE;
     CloseHandle(h);
-    return true;
+    return readable;
 }
 inline bool seed(const wstring &source, const wstring &dest) {
     if (dest.empty() || source.empty())

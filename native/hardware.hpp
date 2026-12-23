@@ -95,34 +95,49 @@ struct Bstr {
 };
 struct Wmi {
     ComPtr<IWbemServices> service;
-    Wmi() {
+    Wmi() { connect(); }
+    // Dimmer can start before the WMI service at sign-in. A restarted service also drops the connection.
+    bool connect() {
+        if (service)
+            return true;
         ComPtr<IWbemLocator> locator;
+        ComPtr<IWbemServices> next;
         if (FAILED(
                 CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&locator))) ||
-            FAILED(locator->ConnectServer(Bstr(L"ROOT\\WMI"), nullptr, nullptr, nullptr, 0, nullptr, nullptr,
-                                          &service)))
-            return;
-        if (FAILED(CoSetProxyBlanket(service.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
-                                     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr,
-                                     EOAC_NONE)))
+            FAILED(locator->ConnectServer(Bstr(L"ROOT\\WMI"), nullptr, nullptr, nullptr,
+                                          WBEM_FLAG_CONNECT_USE_MAX_WAIT, nullptr, nullptr, &next)) ||
+            FAILED(CoSetProxyBlanket(next.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                                     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE)))
+            return false;
+        service = next;
+        return true;
+    }
+    // Reconnect next time after a broken connection, but not when the PC simply has no such panel.
+    HRESULT checked(HRESULT hr) {
+        if (FAILED(hr) && (HRESULT_FACILITY(hr) != FACILITY_ITF || hr == HRESULT(WBEM_E_TRANSPORT_FAILURE) ||
+                           hr == HRESULT(WBEM_E_SHUTTING_DOWN)))
             service.Reset();
+        return hr;
     }
     void read(vector<Display> &list, const std::atomic<unsigned> *active = nullptr,
               unsigned generation = 0) {
-        if (!service || isCancelled(active, generation))
+        if (isCancelled(active, generation) || !connect())
             return;
         ComPtr<IEnumWbemClassObject> query;
-        if (FAILED(service->ExecQuery(
+        if (FAILED(checked(service->ExecQuery(
                 Bstr(L"WQL"),
                 Bstr(L"SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness WHERE Active=TRUE"),
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &query)))
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &query))))
             return;
-        for (;;) {
+        for (int waits = 0;;) {
             if (isCancelled(active, generation))
                 break;
             ULONG count = 0;
             ComPtr<IWbemClassObject> row;
-            if (query->Next(1500, 1, row.GetAddressOf(), &count) != S_OK || !count)
+            HRESULT hr = checked(query->Next(1500, 1, row.GetAddressOf(), &count));
+            if (hr == WBEM_S_TIMEDOUT && ++waits < 4)
+                continue; // A busy PC can need several seconds, for example at sign-in.
+            if (hr != S_OK || !count)
                 break;
             VARIANT id{}, level{};
             if (SUCCEEDED(row->Get(L"InstanceName", 0, &id, nullptr, nullptr)) && id.vt == VT_BSTR &&
@@ -143,11 +158,11 @@ struct Wmi {
         }
     }
     bool set(const wstring &instance, int value) {
-        if (!service)
+        if (!connect())
             return false;
         ComPtr<IWbemClassObject> cls, signature, args, result;
         Bstr method(L"WmiSetBrightness");
-        if (FAILED(service->GetObject(Bstr(L"WmiMonitorBrightnessMethods"), 0, nullptr, &cls, nullptr)) ||
+        if (FAILED(checked(service->GetObject(Bstr(L"WmiMonitorBrightnessMethods"), 0, nullptr, &cls, nullptr))) ||
             FAILED(cls->GetMethod(method, 0, &signature, nullptr)) ||
             FAILED(signature->SpawnInstance(0, &args)))
             return false;
@@ -166,8 +181,8 @@ struct Wmi {
         }
         path += L'"';
         // Providers differ on ReturnValue (Boolean on the Book). Verify by reading the panel back.
-        return SUCCEEDED(
-            service->ExecMethod(Bstr(path.c_str()), method, 0, nullptr, args.Get(), &result, nullptr));
+        return SUCCEEDED(checked(
+            service->ExecMethod(Bstr(path.c_str()), method, 0, nullptr, args.Get(), &result, nullptr)));
     }
 };
 

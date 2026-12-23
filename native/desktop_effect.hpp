@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include "commands.hpp"
 
 // A single desktop transform reaches shell surfaces outside the ordinary HWND stack.
 // Never compose with, or restore over, a transform owned by another application.
@@ -9,7 +10,7 @@ struct DesktopEffect {
     struct Matrix { float v[5][5]{}; };
     static Matrix shade(int level, COLORREF tint) {
         Matrix m{};
-        float a = std::clamp(level, 0, 75) / 100.f;
+        float a = std::clamp(level, 0, maxShade) / 100.f;
         for (int i = 0; i < 3; ++i)
             m.v[i][i] = 1.f - a;
         m.v[3][3] = m.v[4][4] = 1.f;

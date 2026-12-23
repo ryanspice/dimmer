@@ -13,6 +13,7 @@ SetCompressor /SOLID lzma
 !define STARTCMD '"$INSTDIR\DimmerNative.exe" --tray'
 
 Var PreviousStartup
+Var StartupMode
 Name "${APP}"
 OutFile "${OUTPUT}"
 InstallDir "${LOCATION}"
@@ -68,8 +69,11 @@ SectionEnd
 
 Section /o "Start with Windows" Startup
   ClearErrors
-  WriteRegStr HKCU "${RUNKEY}" "DimmerNative" '${STARTCMD}'
-  IfErrors 0 +3
+  StrCmp $PreviousStartup "" +2
+    WriteRegStr HKCU "${RUNKEY}" "DimmerNative" '${STARTCMD}'
+  ExecWait '"$INSTDIR\DimmerNative.exe" $StartupMode' $0
+  IfErrors +2
+  StrCmp $0 0 +3
     SetErrorLevel 1
     Abort "Could not enable startup."
 SectionEnd
@@ -78,6 +82,7 @@ Section -Finalize
   SectionGetFlags ${Startup} $0
   IntOp $0 $0 & ${SF_SELECTED}
   StrCmp $0 0 0 done
+  ExecWait '"$INSTDIR\DimmerNative.exe" --startup-off'
   ReadRegStr $0 HKCU "${RUNKEY}" "DimmerNative"
   StrCmp $0 "" done
   StrCmp $0 $PreviousStartup 0 done
@@ -91,23 +96,33 @@ Function .onInit
     Abort
   ${EndIf}
   SetShellVarContext current
+  StrCpy $StartupMode "--startup-on"
   ReadRegStr $0 HKCU "${RUNKEY}" "DimmerNative"
   StrCpy $PreviousStartup $0
-  StrCmp $0 "" checkOption
+  StrCmp $0 "" checkTask
   ; Recognize an earlier portable app without taking over an unrelated Run entry.
   StrLen $1 '\DimmerNative.exe" --tray'
   IntOp $1 0 - $1
   StrCpy $2 $0 "" $1
-  StrCmp $2 '\DimmerNative.exe" --tray' enable
+  StrCmp $2 '\DimmerNative.exe" --tray' upgrade
   MessageBox MB_ICONSTOP|MB_OK "An unrecognized DimmerNative startup command already exists. Review it before installing." /SD IDOK
   SetErrorLevel 3
   Abort
+  checkTask:
+  ReadEnvStr $1 USERNAME
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Query /TN "DimmerNative-$1"'
+  Pop $0
+  StrCmp $0 0 0 checkOption
+  upgrade:
+    ; Keeps startup off if it was turned off in Task Manager or Task Scheduler.
+    StrCpy $StartupMode "--startup-upgrade"
+    SectionSetFlags ${Startup} ${SF_SELECTED}
   checkOption:
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/STARTUP" $1
   IfErrors done
-  enable:
+    StrCpy $StartupMode "--startup-on"
     SectionSetFlags ${Startup} ${SF_SELECTED}
   done:
 FunctionEnd
@@ -120,6 +135,7 @@ FunctionEnd
 
 Section "Uninstall"
   !insertmacro RequireClosed
+  ExecWait '"$INSTDIR\DimmerNative.exe" --startup-off'
   ClearErrors
   Delete "$INSTDIR\DimmerNative.exe"
   IfErrors 0 +3

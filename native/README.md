@@ -1,4 +1,4 @@
-# Dimmer Native 1.1.1 for Windows
+# Dimmer Native 1.1.2 for Windows
 
 A standalone x64 Windows tray utility. The native build runs independently of the existing WinUI project. Use one dimming app at a time to avoid stacking shades. Exit other brightness schedulers before testing this one's schedule.
 
@@ -12,13 +12,13 @@ Open **… → Appearance** for Slim mode, a monochrome tray icon that follows t
 
 ## Follow Windows brightness
 
-For a built-in panel stuck at full backlight, select the panel and open **… → Extra dim follows Windows brightness**. Dimmer reads brightness through WMI every 1.5 seconds until Windows sends a brightness notification. It then follows notifications with a 15-second backup check. A missed change restores faster polling. It applies 100 minus the reported percentage, capped at 75% Extra dim. For example, 38% brightness gives 62% Extra dim. The reading reflects changes exposed by the driver, including automatic adjustments when reported. It does not measure actual panel luminance. If the backlight still works, the additional shade may be too dark.
+For a built-in panel stuck at full backlight, select the panel and open **… → Extra dim follows Windows brightness**. Dimmer reads brightness through WMI every 1.5 seconds until Windows sends a brightness notification. It then uses the level in each notification, confirms it through WMI a second later, and keeps a 15-second backup check. A missed change restores faster polling. It applies 100 minus the reported percentage, capped at 75% Extra dim before any offset. For example, 38% brightness gives 62% Extra dim. The reading reflects changes exposed by the driver, including automatic adjustments when reported. It does not measure actual panel luminance. If the backlight still works, the additional shade may be too dark.
 
-While following Windows, toggle **… → Edit dim offset**. Use − to brighten and + to darken in one-point steps. Click the center to reset. Hide the editor with the same menu command. Dimmer saves the signed correction per display and limits the resulting shade to 0–75%. For example, 36% Windows brightness with a −10 offset gives 54% Extra dim.
+While following Windows, toggle **… → Edit dim offset**. Use − to brighten and + to darken in one-point steps. Click the center to reset. Hide the editor with the same menu command. Dimmer saves the signed correction per display and limits the resulting shade to 0–90%. The offset applies after the 75% cap, so it still works at minimum Windows brightness. For example, 36% Windows brightness with a −10 offset gives 54% Extra dim.
 
 **Include taskbar** also tracks classic and XAML tray overflow windows, Notifications, Quick Settings, Widgets, Start and Search. Dimmer checks after shell show, uncloak and foreground events and again at 380 and 900 ms. Checks deferred during a Dimmer menu resume when it closes. Recovery raises only Dimmer’s own click-through layers. Windows may reserve higher stacking levels for shell surfaces.
 
-Turning the option off restores the manual shade. Adjusting Extra dim manually or using Clear exits follow mode. Pause suspends it. Follow takes precedence over preset shade values, and idle dimming can darken the screen further. A missed sample keeps the last reading. If a rescan finds no matching WMI panel, the manual shade applies. The mode itself never writes hardware brightness.
+Turning the option off restores the manual shade. Moving the Extra dim slider changes the offset and keeps following. Clear exits follow mode. Pause suspends it. Follow takes precedence over preset shade values, and idle dimming can darken the screen further. A missed sample keeps the last reading. If a rescan finds no matching WMI panel, Dimmer keeps the last reading and tries again. It also saves that reading, so the right shade is there at sign-in before Windows reports the brightness. The mode itself never writes hardware brightness.
 
 ## Dimming Windows system popups
 
@@ -26,9 +26,15 @@ In the tray menu, enable **Include taskbar**, then **Dim system popups (single S
 
 The effect applies across the desktop, so Dimmer uses the regular click-through shade for multiple displays, cloned screens, HDR, unknown display modes, active zoom or an existing nonidentity full-screen color effect. Pause, Clear, session lock and normal exit release the effect if it still matches Dimmer’s last write. Uncheck **Dim system popups** to return to the regular shade. Screen captures may differ from physical output.
 
+## Dim the mouse pointer
+
+Windows draws the pointer above every dimming layer, so it normally stays bright. Turn on **Dim mouse pointer** in the tray menu to use darker copies of your own pointers, including their size and animations. With several displays, the pointer matches the least dimmed one. Inverting pointers become light with a dark edge. While HDR is on, Dimmer adjusts the pointer and its own panel to match how Windows blends the shade.
+
+Pause, Clear, lock and exit bring your originals back, and so does a Windows security prompt while it is open. If Dimmer is force-closed, reopening it restores them. Apps that draw their own pointer, such as some games and design tools, keep theirs bright.
+
 ## Install on Windows
 
-Get the installer, standalone executable and SHA-256 checksums from [Windows releases](https://github.com/ryanspice/dimmer/releases). Check the version on the release page or [build 1.1.1](#build-and-launch) from this source. The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
+Get the installer, standalone executable and SHA-256 checksums from [Windows releases](https://github.com/ryanspice/dimmer/releases). Check the version on the release page or [build 1.1.2](#build-and-launch) from this source. The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
 
 ## Build and launch
 
@@ -50,7 +56,7 @@ Extra dim is restored by display ID. A new configuration starts clear. Schedules
 ## Controls
 
 - Left-click the sun to open or dismiss the panel. Choose the display by name or number. Right-click the icon or open the three dots for options. Escape or clicking outside the panel, including on the taskbar, dismisses it. Click a percentage or tab to a slider, type a value and press Enter. Tab moves between controls, arrows adjust sliders and Enter activates buttons.
-- Brightness adjusts an internal backlight through WMI or a supported external display through DDC/CI. Extra dim adds a black layer from 0 to 75%. Displays without a hardware control still support dimming. Duplicated outputs with ambiguous hardware mapping are skipped.
+- Brightness adjusts an internal backlight through WMI or a supported external display through DDC/CI. Extra dim adds a black layer from 0 to 90%. Displays without a hardware control still support dimming. Duplicated outputs with ambiguous hardware mapping are skipped.
 - Link displays sends the same levels to all available screens. Use **Display limits** to set a minimum and maximum from the selected display's current brightness. Limits apply to presets and commands too. DDC contrast steps target the selected screen only.
 - Scroll over the tray icon for brightness or hold Shift to adjust dimming. Middle-click pauses or resumes the shade. In the panel scroll over Extra dim to adjust the shade.
 - Ctrl+Alt+Up/Down changes brightness. Ctrl+Alt+Right/Left changes extra dimming. Ctrl+Alt+Home clears all shades. Disable global shortcuts in the menu if another app uses them.
@@ -64,7 +70,11 @@ Extra dim is restored by display ID. A new configuration starts clear. Schedules
 
 The badge reports Windows HDR state on the selected output. **Brightness** adjusts the hardware backlight. **SDR brightness** sets the white level Windows uses for standard content while HDR is on. The nits shown are the [Windows reference white level](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level), not a measurement of the panel. **Extra dim** adds a software shade. Click the HDR switch at the top or focus it with Tab and press Space. This changes Windows HDR only on the selected display, even when linked. The screen may briefly blank. Dimmer rechecks Windows before showing the new state. SDR-only, mirrored and unidentified outputs have no switch.
 
-Opening the panel, Windows settings changes and a 15-second timer check active paths and HDR without DDC writes. The app rescans after device changes, unlock and resume. Failed queries and missing displays trigger retries at 1, 3, 10, 30 and then 60 seconds. Newly connected displays with no initial hardware reading get three early retries. The app checks active monitor identities before writes and skips ambiguous mirrors. A disconnected display can acquire a new ID on a different port.
+Opening the panel, Windows settings changes and a 15-second timer check active paths and HDR without DDC writes. The app rescans after device changes, unlock and resume. At sign-in, unlock and resume it applies the last known shade first, without waiting for the monitors to answer. Failed queries and missing displays trigger retries at 1, 3, 10, 30 and then 60 seconds. Newly connected displays with no initial hardware reading get three early retries. The app checks active monitor identities before writes and skips ambiguous mirrors. A disconnected display can acquire a new ID on a different port.
+
+## Start with Windows
+
+**Start with Windows** registers a sign-in task for your account, named `DimmerNative-<username>`. It avoids the delay Windows adds to ordinary startup apps. Turn it off from the Dimmer menu or in Task Scheduler. It does not appear in Task Manager's startup list. If Windows blocks the task, Dimmer uses the ordinary startup entry. Upgrades leave startup off if you turned it off in Task Scheduler or Task Manager.
 
 ## Tray recovery and logs
 
@@ -85,7 +95,7 @@ Day starts at 07:00 with 80% brightness and no shade. Evening starts at 18:00 wi
 
 Right-click the tray icon and choose **Settings location → Open current folder** to find your settings. **Choose folder** copies your settings into a new settings.ini and switches immediately. If one already exists, Dimmer asks before loading it on the next launch. **Use default on next launch** returns to your original portable or local file. The folder choice stays on this PC.
 
-For OneDrive, choose a separate folder per computer, such as `OneDrive\Dimmer\Laptop`. Keep it available offline. Sharing one file between running copies can overwrite changes. If Dimmer cannot open the chosen file at startup it uses the portable or local file for that session. Restart after syncing to reload the chosen file.
+For OneDrive, choose a separate folder per computer, such as `OneDrive\Dimmer\Laptop`. Keep it available offline. Sharing one file between running copies can overwrite changes. If Dimmer cannot read the chosen file at startup, it uses the portable or local file, checks every five seconds for ten minutes and switches when the chosen file is ready. After that, restart Dimmer to load it.
 
 By default, preferences live in `%LOCALAPPDATA%\DimmerNative\settings.ini`. To customize the schedule, exit first and set Hour0, Hour1 and Hour2 under [Dimmer] to ascending whole hours from 0 through 23. Invalid sequences use the defaults. Display limits are keyed by the Windows monitor interface path. Changing ports or adapters can change that identity.
 
@@ -94,11 +104,12 @@ For portable mode create an empty DimmerNative.ini beside the executable before 
 | INI section | Options |
 |---|---|
 | [Dimmer] | Theme 0 follows Windows, 1 light, 2 dark. Tint is a decimal Windows COLORREF. Scroll enables the tray wheel. Step sets the wheel and hotkey increment from 1 to 50. RefreshSeconds defaults to 0 (event-driven), positive values use at least 5 seconds. |
+| [Dimmer] | DimPointer=1 dims the mouse pointer. DimSystemPopups=1 and IncludeTaskbar=1 match the tray options. |
 | [Dimmer] | Set Schedule=1 for automatic presets. Hour0 through Hour2 and Minute0 through Minute2 set ascending local starts. Brightness0 through Brightness2 and Shade0 through Shade2 hold the levels. |
 | [Dimmer] | Solar=1 uses sunrise and sunset for the first two scheduled presets. Supply Latitude100 and Longitude100 as signed hundredths of degrees, east positive. [NOAA equations](https://gml.noaa.gov/grad/solcalc/solareqns.PDF) use the current Windows UTC offset. Missing coordinates, polar conditions or sunset after Night fall back to fixed times. |
-| [Dimmer] | Idle=1 enables IdleMinutes (1–1440) and IdleShade (0–75). Profiles=1 enables foreground rules. |
+| [Dimmer] | Idle=1 enables IdleMinutes (1–1440) and IdleShade (0–90). Profiles=1 enables foreground rules. |
 | [Profiles] | Map an executable filename to 0 for Day, 1 for Evening or 2 for Night. For example, reader.exe=1. Foreground changes apply the preset to all displays. Dimmer checks again every 15 seconds, or every second if the foreground hook is unavailable. Returning to an unlisted app restores the previous levels, then schedule changes apply. |
-| [full monitor ID from --List] | Name, Order (lowest first), Shade, Minimum, Maximum and Midpoint. Midpoint is the hardware percentage at a logical 50%, from 1 to 99. Two linear segments join 0, midpoint and 100. Limits clamp the logical brightness. VcpCode enables a custom DDC menu (1–255 except power), with 11 steps to VcpMax (default 100). Per-screen Brightness0…2 and Shade0…2 override global presets. |
+| [full monitor ID from --List] | Name, Order (lowest first), Shade, FollowWindows, DimOffset (−90 to 90), Minimum, Maximum and Midpoint. Midpoint is the hardware percentage at a logical 50%, from 1 to 99. Two linear segments join 0, midpoint and 100. Limits clamp the logical brightness. VcpCode enables a custom DDC menu (1–255 except power), with 11 steps to VcpMax (default 100). Per-screen Brightness0…2 and Shade0…2 override global presets. |
 | [Hotkeys] | Key1…5 are Windows virtual-key numbers for clear, brightness up/down and shade up/down. Zero disables a binding. Modifiers1…5 use the Windows mask (Alt 1, Ctrl 2, Shift 4, Win 8). Target2…5 accept a full monitor ID or * for all, otherwise use selected/linked displays. |
 
 ## Command line

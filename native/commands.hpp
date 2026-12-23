@@ -4,6 +4,8 @@
 #include <optional>
 #include <string_view>
 #include <algorithm>
+// Leave enough light to find the controls.
+constexpr int maxShade = 90;
 namespace cli {
 constexpr ULONG_PTR protocol = 0x44494D33;
 constexpr UINT resultMessage = WM_APP + 11;
@@ -22,7 +24,7 @@ inline bool valid(const Command &c) {
     case Offset:
         return c.value >= -100 && c.value <= 100;
     case Dim:
-        return c.value >= 0 && c.value <= 75;
+        return c.value >= 0 && c.value <= maxShade;
     case Vcp:
         return c.code >= 0 && c.code <= 255 && c.value >= 0 && c.value <= 65535;
     case Show:
