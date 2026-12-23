@@ -1,2 +1,2 @@
-#define DIMMER_VERSION "1.1.1"
-#define DIMMER_VERSION_NUM 1,1,1,0
+#define DIMMER_VERSION "1.1.2"
+#define DIMMER_VERSION_NUM 1,1,2,0

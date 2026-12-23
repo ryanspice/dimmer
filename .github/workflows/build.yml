@@ -45,4 +45,6 @@ jobs:
         run: |
           ./native/build.ps1
           $version = (Get-Item bin/native/DimmerNative.exe).VersionInfo.ProductVersion
-          if ($version -ne '1.1.1') { throw "Unexpected Dimmer Native version $version" }
+          $expected = [regex]::Match((Get-Content native/version.h -Raw), 'DIMMER_VERSION "([\d.]+)"').Groups[1].Value
+          if (!$expected -or $version -ne $expected) { throw "Unexpected Dimmer Native version $version" }
+          if (!(Get-Content native/README.md -Raw).StartsWith("# Dimmer Native $version ")) { throw 'Version drift in native/README.md' }

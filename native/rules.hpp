@@ -61,9 +61,10 @@ inline bool startsWithWindows() {
                ERROR_SUCCESS &&
            startupCommand() == value;
 }
-inline bool toggleStartup() {
-    if (startsWithWindows())
-        return RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, L"DimmerNative") == ERROR_SUCCESS;
+inline bool removeRunEntry() {
+    return RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, L"DimmerNative") == ERROR_SUCCESS;
+}
+inline bool addRunEntry() {
     auto cmd = startupCommand();
     DWORD size{};
     if (cmd.size() >= 260 || RegGetValueW(HKEY_CURRENT_USER, runKey, L"DimmerNative", RRF_RT_ANY, nullptr,

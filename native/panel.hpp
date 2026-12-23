@@ -248,7 +248,7 @@ inline void render(Graphics &g, const View &v, float scale, bool backdrop = fals
     };
     slider(Brightness, L"Brightness", v.brightness, 100, amber);
     slider(WhiteLevel, L"SDR brightness", v.white, 100, violet);
-    slider(Shade, v.following ? L"Extra dim · Windows" : L"Extra dim", v.shade, 75, blue);
+    slider(Shade, v.following ? L"Extra dim · Windows" : L"Extra dim", v.shade, maxShade, blue);
     if (boxes[ResetOffset].w) {
         for (auto c : {LessDim, ResetOffset, MoreDim})
             button(c, surface);
