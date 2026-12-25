@@ -32,6 +32,12 @@ jobs:
           $readme = Get-Content README.md -Raw
           if (!$readme.Contains("source preview **$version**")) { throw 'Version drift in README' }
           Add-Content $env:GITHUB_STEP_SUMMARY "Dimmer version: $version (Windows x64 build)"
+      # The package versions are pinned in the project file, so the key covers them.
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Dimmer.csproj') }}
       - name: Build
         run: dotnet build Dimmer.csproj -c Release --verbosity minimal
       - name: Verify Windows output
@@ -40,6 +46,13 @@ jobs:
           $file = 'bin/Release/net8.0-windows10.0.19041.0/win-x64/Dimmer.exe'
           if (!(Test-Path -LiteralPath $file)) { throw 'Windows build output missing' }
           Get-Item -LiteralPath $file | Select-Object Name, Length
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Build Dimmer Native and verify Windows version metadata
         shell: pwsh
         run: |
