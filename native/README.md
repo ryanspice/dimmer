@@ -14,6 +14,8 @@ Open **… → Appearance** for Slim mode, a monochrome tray icon that follows t
 
 The Book’s built-in screen keeps its own Extra dim level, Windows brightness setting and offset. On a desktop, Dimmer remembers the first primary display. Changing which screen Windows calls primary leaves that choice in place.
 
+**Upgrading from 1.1.x** keeps the main display’s settings. Other screens start clear the first time you use each setup in 1.2.0, even if you previously saved a shade for them. Their old monitor settings remain in the INI.
+
 New external screens start at **0% Extra dim** with automatic dimming and linking off. The **?** beside Extra dim is available even when the main display is selected. If you hide that slider, use **… → Use main display dimming**. Nothing pops up when you connect a screen.
 
 - Ignore **?** to keep the defaults and decide later. Choose **No** to keep those defaults and dismiss the question for this setup.
@@ -21,6 +23,12 @@ New external screens start at **0% Extra dim** with automatic dimming and linkin
 - To set a different level, select a screen and adjust Extra dim yourself. That screen keeps its manual choice when you answer for the others.
 
 Dimmer remembers each combination of displays separately, including external-only and mirrored setups. Mirrored screens share a single shade while duplicated. Switching back restores your previous settings. Changing a port can give Windows a new monitor ID.
+
+When a monitor returns, it catches up with the schedule or active app profile without resetting adjustments on other screens. If you inherit a temporary app profile, the new screen returns to the main display’s usual dim level when the profile ends.
+
+If Windows cannot identify all the screens, you can still dim them manually. Temporary levels survive retries while the same layout remains connected. Dimmer clears them when the layout changes and never saves them under a Windows display number.
+
+**Replacing a desktop monitor** requires a one-time choice. Disconnect the previous main display, select the replacement, then choose **… → Use as main display** and confirm. The new main keeps its current dimming and becomes eligible for scheduled and app-specific hardware brightness changes. The option is unavailable on a Book, on mirrors, and while Windows cannot identify the setup.
 
 ## Follow Windows brightness
 
@@ -121,7 +129,7 @@ For portable mode create an empty DimmerNative.ini beside the executable before 
 | [Dimmer] | Solar=1 uses sunrise and sunset for the first two scheduled presets. Supply Latitude100 and Longitude100 as signed hundredths of degrees, east positive. [NOAA equations](https://gml.noaa.gov/grad/solcalc/solareqns.PDF) use the current Windows UTC offset. Missing coordinates, polar conditions or sunset after Night fall back to fixed times. |
 | [Dimmer] | Idle=1 enables IdleMinutes (1–1440) and IdleShade (0–90). Profiles=1 enables foreground rules. |
 | [Profiles] | Map an executable filename to 0 for Day, 1 for Evening or 2 for Night. For example, reader.exe=1. Foreground changes apply the preset to the main display and the preset shade to screens that inherited its dimming. Dimmer checks again every 15 seconds, or every second if the foreground hook is unavailable. Returning to an unlisted app restores the previous levels, then schedule changes apply. |
-| [Dimmer] and [Setup-…] | MainDisplay holds the main monitor ID. Setup sections remember Link and the separate software shade for each external output. Mode 1 is manual, 2 inherits dimming rules. Unanswered outputs have no saved mode. |
+| [Dimmer] and [Setup-…] | MainDisplay holds the main monitor ID. BuiltIn=1 in the panel’s own section protects its identity when Windows hides the internal path. Setup sections remember Link and the separate software shade for each external output. Mode 1 is manual, 2 inherits dimming rules. Unanswered outputs have no saved mode. |
 | [full monitor ID from --List] | Name, Order (lowest first), Shade, FollowWindows, DimOffset (−90 to 90), Minimum, Maximum and Midpoint. Midpoint is the hardware percentage at a logical 50%, from 1 to 99. Two linear segments join 0, midpoint and 100. Limits clamp the logical brightness. VcpCode enables a custom DDC menu (1–255 except power), with 11 steps to VcpMax (default 100). Per-screen Brightness0…2 and Shade0…2 override global presets. |
 | [Hotkeys] | Key1…5 are Windows virtual-key numbers for clear, brightness up/down and shade up/down. Zero disables a binding. Modifiers1…5 use the Windows mask (Alt 1, Ctrl 2, Shift 4, Win 8). Target2…5 accept a full monitor ID or * for all, otherwise use selected/linked displays. |
 

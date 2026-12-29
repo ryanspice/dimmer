@@ -15,6 +15,8 @@ $probe.ExitCode
 
 The hidden probe exits with 0 after a successful launch, 3 if another preview owns the session or 4 if WinUI activation failed. The startup check briefly registers a test tray icon and exercises recovery. The optional `--bounds` and `--input` checks display a temporary 2% shade. The input check needs one click on its test button. See [black shade verification](Black-shade.md) for the optional color test.
 
+The current preview falls back to the basic tray when the WinUI activation class is unavailable (0x80040111) or unregistered (0x80040154) before the application callback begins. The startup test injects both errors and checks that later failures still propagate.
+
 ## Results from 17 December 2026
 
 ## What failed and what changed

@@ -60,6 +60,18 @@ internal static class DesktopChecks
         try { Startup.Run(_ => throw new COMException("Unrelated", unchecked((int)0x80004005)), false, () => calls++); }
         catch (COMException) { propagated = true; }
         Require(propagated && calls == 0, "Unrelated failure swallowed");
+        static COMException Unregistered() => new("Injected unregistered class", unchecked((int)0x80040154));
+        Startup.Run(_ => throw Unregistered(), true, () => calls++);
+        Require(calls == 0 && Environment.ExitCode == 4, "Hidden probe concealed unregistered class");
+        Environment.ExitCode = 0;
+        propagated = false;
+        try { Startup.Run(enter => { enter(); throw Unregistered(); }, false, () => calls++); }
+        catch (COMException) { propagated = true; }
+        Require(propagated && calls == 0, "Late unregistered class failure swallowed");
+        int fallback = 0;
+        Startup.Run(_ => throw Unregistered(), false, () => fallback++);
+        Require(fallback == 1, "Unregistered startup class missed basic tray recovery");
+        Console.WriteLine("PASS missing activation class fallback, hidden verification and late errors.");
         Startup.Run(_ => throw Missing(), false, () =>
         {
             calls++;

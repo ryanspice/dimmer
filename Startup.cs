@@ -10,12 +10,13 @@ internal static class Startup
     internal static void Run(Action<Action> startWinUI, bool verifyHidden, Action startBasic)
     {
         const int ClassNotAvailable = unchecked((int)0x80040111);
+        const int ClassNotRegistered = unchecked((int)0x80040154);
         bool entered = false;
         try
         {
             startWinUI(() => entered = true);
         }
-        catch (COMException error) when (!entered && error.HResult == ClassNotAvailable)
+        catch (COMException error) when (!entered && error.HResult is ClassNotAvailable or ClassNotRegistered)
         {
             if (verifyHidden) Environment.ExitCode = 4;
             else startBasic();

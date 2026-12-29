@@ -15,7 +15,9 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
         preferredDisplay.clear();
         message.clear();
         selected = 0;
-        profile = lastSlot = -1;
+        profile = -1;
+        profiled.clear();
+        scheduledSlots.clear();
         idle = autoIdle = profiles = schedule = shadesDirty = offsetsDirty = false;
         setup = {};
         hidden = 0;
@@ -106,6 +108,10 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
     expect(offerDim() && !shadeFor(screens[1]) &&
                !GetPrivateProfileInt(dockKey.c_str(), L"Mode", 0, ini.c_str()),
            "ignoring, dismissing or answering a stale prompt cannot opt in");
+    view.focus = InheritDim;
+    refreshView();
+    expect(view.note == L"Displays changed. Choose again.", "a focused question keeps the expired prompt notice visible");
+    view.focus = None;
     auto oldDock = dimOffer();
     restoreKnown({book, tv});
     applyDimChoice(IDYES, oldDock);
@@ -138,6 +144,7 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
     setup.read(ini);
     restoreSaved({desk});
     expect(mainShade() == 63 && setup.mainKey == book.key, "offline main reading and offset survive restart");
+    expect(!canMakeMain(), "a closed Book cannot be replaced by an external monitor");
     applyDimChoice(IDNO, dimOffer());
     restoreKnown({desk});
     idle = true;
@@ -246,6 +253,139 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
                !shadeFor(screens[0]) && mainShade() == 31,
            "late scan from before resume cannot put the main shade back over a new external screen");
     scanning = false;
+    reset();
+    setup.read(ini, [] { return DisplayTopology{{}, true}; });
+    restoreSaved({desk});
+    expect(!canMakeMain() && offerDim() && mainShade() == 31,
+           "a known built-in panel stays protected even without Windows follow or an active internal path");
+    reset();
+    ini = (dir / L"unknown.ini").wstring();
+    unknown.key = L"\\\\.\\DISPLAY8";
+    auto inventory = [](vector<Display> list) {
+        Job job{generation, {}};
+        job.result = std::move(list);
+        complete(job);
+    };
+    inventory({book, unknown, tv});
+    selected = 1;
+    adjust(Shade, 40);
+    selected = 2;
+    adjust(Shade, 24);
+    auto temporary = screens[1].dimKey();
+    inventory({book, unknown, tv});
+    expect(shadeFor(screens[1]) == 40 && shadeFor(screens[2]) == 24 && !screens[2].automatic() &&
+               !GetPrivateProfileInt(temporary.c_str(), L"Shade", 0, ini.c_str()),
+           "manual dimming survives unidentified monitor retries without persisting temporary IDs");
+    pauseShade();
+    inventory({tv, unknown, book});
+    expect(!shadeFor(screens[1]) && chosenShade(screens[1]) == 40 && chosenShade(screens[0]) == 24,
+           "reordered retries preserve paused temporary levels");
+    unknown.work.right = 10;
+    inventory({tv, unknown, book});
+    expect(!paused.empty() && !chosenShade(screens[1]) && !chosenShade(screens[0]),
+           "a changed layout cannot reuse a temporary shade while paused");
+    pauseShade();
+    selected = 1;
+    adjust(Shade, 40);
+    inventory({book});
+    inventory({tv, unknown, book});
+    expect(!shadeFor(screens[1]) && !offerDim(), "recycled display number starts clear after a disconnect");
+
+    reset();
+    ini = (dir / L"schedule.ini").wstring();
+    restoreSaved({book, desk});
+    applyDimChoice(IDYES, dimOffer());
+    schedule = true;
+    // Exercise the timer path regardless of the host's local time.
+    int hours[] = {times[0], times[1], times[2]};
+    int minutes[] = {startMinutes[0], startMinutes[1], startMinutes[2]};
+    bool wasSolar = solar;
+    solar = false;
+    startMinutes[0] = startMinutes[1] = startMinutes[2] = 0;
+    times[0] = times[1] = times[2] = 0;
+    tick();
+    restoreKnown({book});
+    times[1] = times[2] = 24;
+    tick();
+    adjust(Shade, 17);
+    restoreKnown({book, desk});
+    bool night = shadeFor(screens[1]) == 55;
+    tick();
+    expect(night && mainShade() == 17 && !shadeFor(screens[1]) && requests.empty(),
+           "a returning inherited screen catches up to day without resetting the main or writing hardware");
+    restoreKnown({desk});
+    times[1] = times[2] = 0;
+    tick();
+    bool clear = offerDim() && !shadeFor(screens[0]);
+    restoreKnown({book, desk});
+    tick();
+    expect(clear && mainShade() == 55 && shadeFor(screens[1]) == 55 && requests.empty(),
+           "main and inherited displays catch up to night while unanswered setups stay clear");
+    restoreKnown({book, tv});
+    selected = 0;
+    adjust(Shade, 31);
+    applyDimChoice(IDYES, dimOffer());
+    tick();
+    expect(shadeFor(screens[1]) == 31 && requests.empty(), "Yes holds its promised shade until the next schedule slot");
+    times[1] = times[2] = 24;
+    tick();
+    expect(!shadeFor(screens[1]) && requests.empty(), "the next boundary applies the schedule after Yes");
+    for (int i = 0; i < 3; ++i) {
+        times[i] = hours[i];
+        startMinutes[i] = minutes[i];
+    }
+    solar = wasSolar;
+
+    reset();
+    ini = (dir / L"profile.ini").wstring();
+    restoreSaved({book, desk});
+    adjust(Shade, 10);
+    auto priorProfile = dimOffer();
+    changeProfile(2);
+    applyDimChoice(IDYES, priorProfile);
+    expect(offerDim() && !shadeFor(screens[1]) && message == L"App profile changed. Choose again.",
+           "a profile change during confirmation leaves the external display clear");
+    applyDimChoice(IDYES, dimOffer());
+    bool temporaryProfile = shadeFor(screens[1]) == 55 &&
+                            GetPrivateProfileInt(screens[1].dimKey().c_str(), L"Shade", 0, ini.c_str()) == 10;
+    changeProfile(-1);
+    expect(temporaryProfile && mainShade() == 10 && shadeFor(screens[1]) == 10,
+           "Yes during an app profile copies the active level but saves the unmodified main baseline");
+    restoreKnown({book});
+    changeProfile(1);
+    adjust(Shade, 37);
+    restoreKnown({book, desk});
+    changeProfile(1);
+    bool caughtUp = mainShade() == 37 && shadeFor(screens[1]) == 20;
+    changeProfile(-1);
+    expect(caughtUp && mainShade() == 10 && shadeFor(screens[1]) == 10 && requests.empty(),
+           "a returning inherited screen joins the active app profile once and restores its own baseline");
+
+    reset();
+    ini = (dir / L"replacement.ini").wstring();
+    setup.discover({});
+    one = {desk};
+    setup.assign(one, ini, [] { return DisplayTopology{}; });
+    bool held = setup.mainKey.empty() && !one[0].automatic();
+    setup.assign(one, ini, [] { return DisplayTopology{{}, true}; });
+    expect(held && !setup.retryDiscovery && setup.mainKey == desk.key && one[0].choice == DimChoice::Main,
+           "first-launch topology failure recovers the desktop main on a later successful query");
+    restoreSaved({desk});
+    adjust(Shade, 39);
+    restoreKnown({tv});
+    bool replaceable = canMakeMain() && offerDim() && setup.mainKey == desk.key;
+    adjust(Shade, 17);
+    makeMain(tv.key, generation + 1);
+    bool rejected = setup.mainKey == desk.key;
+    makeMain(tv.key, generation);
+    expect(replaceable && rejected && setup.mainKey == tv.key && mainShade() == 17 && !canMakeMain(),
+           "only an explicit current choice can replace a disconnected desktop main");
+    reset();
+    setup.read(ini);
+    restoreSaved({tv, desk});
+    expect(setup.mainKey == tv.key && mainShade() == 17 && !shadeFor(screens[1]) && offerDim() &&
+               GetPrivateProfileInt(desk.key.c_str(), L"Shade", 0, ini.c_str()) == 39 && requests.empty(),
+           "replacement survives restart and preserves the old main section without auto-dimming it as a peer");
     reset();
     followTimer();
     KillTimer(window, 11);

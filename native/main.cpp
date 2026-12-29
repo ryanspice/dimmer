@@ -133,7 +133,8 @@ bool locked = false, includeBar = true, scanning = false, menuOpen = false, idle
 bool profiles = false, solar = false;
 int lat = 99999, lon = 99999, idleMinutes = 5, idleShade = 55, profile = -1;
 std::map<wstring, int> savedLight, savedShade;
-int lastSlot = -1;
+std::map<wstring, int> scheduledSlots;
+std::set<wstring> profiled;
 Control dragging = None;
 int lastDragSample = -1;
 std::vector<DWORD> paintPixels;
@@ -524,7 +525,20 @@ void saveBeforeScan(const vector<Display> &next) {
     if (offsetsDirty || shadesDirty || std::any_of(screens.begin(), screens.end(), leaving))
         persist();
 }
+bool probeMatches(const vector<Display> &old, const vector<Display> &next);
 void prepareSetup(vector<Display> &list) {
+    // An unidentifiable monitor can keep a manual shade across driver retries,
+    // but its display number may be reused as soon as the layout changes.
+    if (!probeMatches(screens, list)) {
+        for (auto &d : screens) {
+            if (d.choice != DimChoice::Unknown)
+                continue;
+            levels.erase(d.dimKey());
+            // Paused state is represented by a nonempty snapshot, even for one screen.
+            if (auto it = paused.find(d.dimKey()); it != paused.end())
+                it->second = 0;
+        }
+    }
     if (!setup.assign(list, ini))
         message = L"Could not save the main display. Will retry.";
     else if (message == L"Could not save the main display. Will retry.")
@@ -623,7 +637,10 @@ void loadDimming(Display &d) {
     if (d.choice == DimChoice::Pending || d.choice == DimChoice::Unknown) {
         d.dimOffset = 0;
         d.follow = false;
-        target[key] = 0;
+        if (d.choice == DimChoice::Unknown)
+            target.try_emplace(key, 0);
+        else
+            target[key] = 0;
         return;
     }
     d.dimOffset = std::clamp(int(GetPrivateProfileInt(key.c_str(), L"DimOffset", 0, ini.c_str())), -maxShade, maxShade);
@@ -638,8 +655,6 @@ void loadDimming(Display &d) {
     }
     if (!target.contains(key))
         target[key] = std::clamp(int(GetPrivateProfileInt(key.c_str(), L"Shade", 0, ini.c_str())), 0, maxShade);
-    if (profile >= 0 && d.automatic())
-        savedShade.try_emplace(key, target[key]);
 }
 void loadLimits(Display &d) {
     loadDimming(d);
@@ -687,8 +702,10 @@ bool probeMatches(const vector<Display> &old, const vector<Display> &next) {
     if (old.size() != next.size())
         return false;
     for (auto &d : old) {
-        auto it = std::find_if(next.begin(), next.end(), [&](auto &n) { return n.key == d.key; });
-        if (it == next.end() || it->monitor != d.monitor || it->clone != d.clone ||
+        auto it = std::find_if(next.begin(), next.end(), [&](auto &n) {
+            return n.key == d.key && n.monitor == d.monitor;
+        });
+        if (it == next.end() || it->clone != d.clone ||
             it->identified != d.identified || it->mirror != d.mirror || !EqualRect(&it->bounds, &d.bounds) ||
             !EqualRect(&it->work, &d.work))
             return false;
@@ -839,8 +856,8 @@ void complete(Job &j) {
         saveBeforeScan(j.result);
         noteScreens();
         keepReadings(j.result, seen);
+        prepareSetup(j.result);
         screens = std::move(j.result);
-        prepareSetup(screens);
         sortDisplays(screens);
         for (auto &d : screens)
             loadLimits(d);
@@ -869,7 +886,7 @@ void complete(Job &j) {
                        std::any_of(
                            screens.begin(), screens.end(),
                            [](auto &d) { return d.identified && !d.clone && d.range[Light].value < 0; });
-        if (screens.empty() || lostHardware || warming ||
+        if (screens.empty() || lostHardware || warming || setup.retryDiscovery || setup.needsSave ||
             std::any_of(screens.begin(), screens.end(), unhealthy))
             retryInventory();
         else {
@@ -954,14 +971,36 @@ void adjust(Control control, int n, bool all = false) {
     }
     paint();
 }
+// A display can join after a schedule boundary or after the foreground app
+// changed. Catch up once, without resetting manual adjustments on its peers.
+bool needsPreset(const Display &d, int slot) {
+    if (!d.automatic())
+        return false;
+    auto &key = d.dimKey();
+    if (profile >= 0) {
+        if (!profiled.insert(key).second)
+            return false;
+        savedShade.try_emplace(key, levels[key]);
+        if (d.choice == DimChoice::Main)
+            savedLight.try_emplace(d.key, d.range[Light].value);
+    } else {
+        auto [it, first] = scheduledSlots.try_emplace(key, slot);
+        if (!first && it->second == slot)
+            return false;
+        it->second = slot;
+    }
+    return true;
+}
 void preset(int i, bool automatic = false) {
     if (locked || scanning || screens.empty())
         return;
     resumePaused();
     auto index = to_wstring(i);
+    bool changed = false;
     for (auto &d : screens) {
-        if (automatic ? !d.automatic() : (!view.linked && &d != &screens[selected]))
+        if (automatic ? !needsPreset(d, i) : (!view.linked && &d != &screens[selected]))
             continue;
+        changed = true;
         manualChoice(d);
         auto &source = automatic && d.choice == DimChoice::Inherited ? setup.mainKey : d.key;
         int shade = GetPrivateProfileInt(source.c_str(), (L"Shade" + index).c_str(), presets[i][1], ini.c_str());
@@ -974,6 +1013,8 @@ void preset(int i, bool automatic = false) {
             writeLevel(d, Light, light);
         }
     }
+    if (!changed)
+        return;
     if (profile < 0 || !automatic)
         remember();
     apply();
@@ -1026,21 +1067,22 @@ int scheduledSlot(SYSTEMTIME t) {
     }
     return slot(t.wHour, t.wMinute);
 }
+int currentSlot() {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    return scheduledSlot(now);
+}
 void changeProfile(int next) {
     if (next < 0 || next > 2)
         next = -1;
-    if (next == profile)
+    if (next == profile && next < 0)
         return;
+    if (next != profile)
+        profiled.clear();
     if (profile < 0) {
         persist();
         savedShade.clear();
         savedLight.clear();
-        for (auto &d : screens) {
-            if (d.automatic())
-                savedShade[d.dimKey()] = levels[d.dimKey()];
-            if (d.choice == DimChoice::Main)
-                savedLight[d.key] = d.range[Light].value;
-        }
     }
     profile = next;
     if (next >= 0)
@@ -1060,8 +1102,7 @@ void updateProfile() {
     if (locked || scanning || !paused.empty())
         return;
     auto app = foregroundApp();
-    if (!app.empty())
-        changeProfile(int(GetPrivateProfileInt(L"Profiles", app.c_str(), -1, ini.c_str())));
+    changeProfile(app.empty() ? profile : int(GetPrivateProfileInt(L"Profiles", app.c_str(), -1, ini.c_str())));
 }
 void tick() {
     if (locked)
@@ -1074,19 +1115,12 @@ void tick() {
         idle = nowIdle;
         apply();
     }
-    SYSTEMTIME t{};
-    GetLocalTime(&t);
     if (scanning || screens.empty() || !paused.empty())
         return;
     if (profiles)
         updateProfile();
-    if (profile >= 0)
-        return;
-    int next = schedule ? scheduledSlot(t) : -1;
-    if (schedule && lastSlot != next) {
-        lastSlot = next;
-        preset(lastSlot, true);
-    }
+    if (schedule && profile < 0)
+        preset(currentSlot(), true);
 }
 UINT nextAutomationDelayMs() {
     if (locked || scanning)
@@ -1183,7 +1217,8 @@ void refreshView() {
         view.note = L"Reading monitor controls…";
     else if (!requests.empty())
         view.note = L"Adjusting monitor…";
-    else if ((view.hover == InheritDim || view.focus == InheritDim) && offerDim() && editing == None)
+    else if (message.empty() && (view.hover == InheritDim || view.focus == InheritDim) &&
+             offerDim() && editing == None)
         view.note = L"Use the main display’s dimming on new screens?";
 }
 BYTE monitorOpacity(HMONITOR monitor) {
@@ -1288,7 +1323,8 @@ void bindKeys() {
 void stopWheel();
 enum StorageCommand { OpenFolder = 16, ChooseFolder, DefaultFolder };
 enum AppearanceCommand { SlimMode = 80, MonoIcon, ResetAppearance, SelectDisplay, ToggleLink, FirstPart };
-static_assert(SlimMode > 70 && int(FirstPart) + int(Parts) <= 100);
+constexpr int makeMainCommand = 99;
+static_assert(SlimMode > 79 && int(FirstPart) + int(Parts) <= makeMainCommand);
 bool leadingRepair = false, deferredRepair = false, hookFallback = false;
 void requestRepair() {
     if (!includeBar || locked || shades.windows.empty())
@@ -1310,39 +1346,71 @@ void finishMenu() {
         requestRepair();
     }
 }
-int mainShade() {
+int mainShade(int *baseline = nullptr) {
+    auto read = [&](const Display &d) {
+        int shade = chosenShade(d);
+        if (baseline) {
+            auto saved = savedShade.find(d.dimKey());
+            *baseline = profile >= 0 && !tracking(d) && saved != savedShade.end() ? saved->second : shade;
+        }
+        return shade;
+    };
     for (auto &d : screens)
         if (d.choice == DimChoice::Main)
-            return chosenShade(d);
+            return read(d);
     // An external-only setup can still use the last level of the closed Book.
     for (auto &d : seen)
         if (d.choice == DimChoice::Main && d.key == setup.mainKey)
-            return chosenShade(d);
+            return read(d);
     Display saved{};
     saved.identified = true;
     saved.key = setup.mainKey;
     loadDimming(saved);
-    return chosenShade(saved);
+    return read(saved);
 }
 struct DimOffer {
     unsigned scan;
     wstring section, source;
-    int shade;
+    int activeProfile, shade, baseline;
 };
-DimOffer dimOffer() { return {generation, setup.linkSection, setup.mainKey, mainShade()}; }
+DimOffer dimOffer() {
+    DimOffer offer{generation, setup.linkSection, setup.mainKey, profile};
+    offer.shade = mainShade(&offer.baseline);
+    return offer;
+}
+void choiceExpired() {
+    message = L"Displays changed. Choose again.";
+    paint();
+}
+void rememberAutomation(const Display &d, int baseline) {
+    if (schedule)
+        scheduledSlots[d.dimKey()] = currentSlot();
+    if (profile >= 0) {
+        profiled.insert(d.dimKey());
+        savedShade[d.dimKey()] = baseline;
+    }
+}
 void applyDimChoice(int answer, const DimOffer &offer) {
-    // The modal loop can process a fast resume before the next hardware scan starts.
-    if ((answer != IDYES && answer != IDNO) || locked || scanning || generation != offer.scan ||
-        offer.section != setup.linkSection || offer.source != setup.mainKey)
+    if (answer != IDYES && answer != IDNO)
         return;
+    // The modal loop can process a fast resume before the next hardware scan starts.
+    if (locked || scanning || generation != offer.scan ||
+        offer.section != setup.linkSection || offer.source != setup.mainKey)
+        return choiceExpired();
+    if (profile != offer.activeProfile) {
+        message = L"App profile changed. Choose again.";
+        paint();
+        return;
+    }
+    message.clear();
     auto &target = paused.empty() ? levels : paused;
     for (auto &d : screens) {
         if (d.choice != DimChoice::Pending)
             continue;
         d.choice = answer == IDYES ? DimChoice::Inherited : DimChoice::Manual;
         target[d.dimKey()] = answer == IDYES ? offer.shade : 0;
-        if (profile >= 0 && d.automatic())
-            savedShade[d.dimKey()] = target[d.dimKey()];
+        if (d.automatic())
+            rememberAutomation(d, offer.baseline);
     }
     persist();
     apply();
@@ -1374,6 +1442,50 @@ void askDimChoice() {
                               MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
     finishMenu();
     applyDimChoice(answer, offer);
+}
+bool canMakeMain() {
+    // A temporarily closed Book must never be treated as a desktop replacement.
+    return setup.desktop && !setup.mainKey.empty() && !setup.linkSection.empty() &&
+           !locked && !scanning && !screens.empty() &&
+           std::none_of(screens.begin(), screens.end(), [](const Display &d) {
+               return d.choice == DimChoice::Main || d.internal || !d.instance.empty() || d.clone || !d.identified;
+           });
+}
+void makeMain(const wstring &key, unsigned scan) {
+    if (generation != scan || !canMakeMain() || screens[selected].key != key)
+        return choiceExpired();
+    auto &d = screens[selected];
+    auto shade = chosenShade(d);
+    auto saved = savedShade.find(d.dimKey());
+    auto baseline = profile >= 0 && saved != savedShade.end() ? saved->second : shade;
+    persist();
+    if (!WritePrivateProfileString(L"Dimmer", L"MainDisplay", key.c_str(), ini.c_str())) {
+        message = L"Could not save the main display.";
+        paint();
+        return;
+    }
+    setup.mainKey = key;
+    setup.needsSave = false;
+    prepareSetup(screens);
+    (paused.empty() ? levels : paused)[key] = shade;
+    rememberAutomation(d, baseline);
+    persist();
+    apply();
+}
+void askMakeMain() {
+    if (!canMakeMain() || menuOpen)
+        return;
+    auto scan = generation;
+    auto key = screens[selected].key;
+    auto question = L"Use " + screens[selected].name + L" as the main display on this PC?\n\n"
+                    L"It will keep its current dimming. Schedules and app profiles can adjust its hardware "
+                    L"brightness. The previous main display will keep its saved settings.";
+    menuOpen = true;
+    auto answer = MessageBoxW(window, question.c_str(), L"Dimmer · Replace main display",
+                              MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    finishMenu();
+    if (answer == IDYES)
+        makeMain(key, scan);
 }
 // WMI and DDC can take seconds at sign-in. Show the saved shade first. The inventory replaces this list.
 void restoreSaved(vector<Display> list = displays()) {
@@ -1412,7 +1524,9 @@ bool retrySettings(const wstring &exe = executablePath(), const wstring &folder 
     savedLight.clear();
     seen.clear();
     offsetsDirty = shadesDirty = idle = false;
-    profile = lastSlot = -1;
+    profile = -1;
+    profiled.clear();
+    scheduledSlots.clear();
     if (message == fallbackNote)
         message.clear();
     preferences(exe, folder);
@@ -1506,6 +1620,8 @@ void menu(bool devices) {
             add(ToggleLink, L"Link displays", view.linked);
         if (!shown(Extra) && offerDim())
             add(79, L"Use main display dimming…", false, !scanning);
+        if (canMakeMain())
+            add(makeMainCommand, L"Use as main display…");
         add(2, L"Refresh displays");
         if (!screens.empty()) {
             auto &d = screens[selected];
@@ -1702,6 +1818,9 @@ void menu(bool devices) {
     case 79:
         askDimChoice();
         break;
+    case makeMainCommand:
+        askMakeMain();
+        break;
     case 37:
         wheelEnabled = !wheelEnabled;
         save(L"Scroll", wheelEnabled);
@@ -1755,7 +1874,7 @@ void menu(bool devices) {
     case 5:
         schedule = !schedule;
         save(L"Schedule", schedule);
-        lastSlot = -1;
+        scheduledSlots.clear();
         tick();
         timers();
         break;

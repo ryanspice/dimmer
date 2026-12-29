@@ -7,35 +7,53 @@
 struct DisplaySetup {
     wstring mainKey, linkSection = L"Dimmer";
     bool desktop = true;
-    bool needsSave = false;
+    bool needsSave = false, retryDiscovery = false;
 
-    void read(const wstring &ini) {
+    static DisplayTopology findPanels() { return DisplayTopology::query(nullptr, 0, true); }
+    void discover(const DisplayTopology &panels) {
+        desktop = panels.valid && panels.entries.empty();
+        retryDiscovery = !panels.valid;
+        if (!panels.valid)
+            return;
+        for (const auto &panel : panels.entries)
+            if (!panel.key.empty() && (mainKey.empty() || !_wcsicmp(mainKey.c_str(), panel.key.c_str()))) {
+                mainKey = panel.key;
+                needsSave = true;
+                break;
+            }
+        retryDiscovery = !desktop && mainKey.empty();
+    }
+
+    void read(const wstring &ini, DisplayTopology (*query)() = findPanels) {
         *this = {};
+        auto knownPanel = [&](const wchar_t *key) {
+            return GetPrivateProfileInt(key, L"BuiltIn", 0, ini.c_str()) == 1 ||
+                   GetPrivateProfileInt(key, L"FollowWindows", 0, ini.c_str()) == 1 ||
+                   GetPrivateProfileInt(key, L"WindowsLevel", -1, ini.c_str()) <= 100;
+        };
         wchar_t saved[512]{};
         if (GetPrivateProfileString(L"Dimmer", L"MainDisplay", L"", saved, 512, ini.c_str())) {
             mainKey = saved;
-            return;
-        }
-        auto panels = DisplayTopology::query(nullptr, 0, true);
-        desktop = panels.valid && panels.entries.empty();
-        for (const auto &panel : panels.entries)
-            if (!panel.key.empty()) {
-                mainKey = panel.key;
-                break;
+            // Windows may temporarily omit every internal path with the lid closed.
+            if (knownPanel(saved)) {
+                desktop = false;
+                return;
             }
+        }
+        discover(query());
         // Older versions saved the Book's WMI reading even when there was no MainDisplay key.
         if (mainKey.empty()) {
             vector<wchar_t> sections(32768);
             GetPrivateProfileSectionNames(sections.data(), DWORD(sections.size()), ini.c_str());
             for (auto key = sections.data(); *key; key += wcslen(key) + 1)
-                if (!_wcsnicmp(key, L"DISPLAY\\", 8) &&
-                    (GetPrivateProfileInt(key, L"FollowWindows", 0, ini.c_str()) == 1 ||
-                     GetPrivateProfileInt(key, L"WindowsLevel", -1, ini.c_str()) <= 100)) {
+                if (!_wcsnicmp(key, L"DISPLAY\\", 8) && knownPanel(key)) {
                     mainKey = key;
+                    needsSave = true;
+                    desktop = false;
+                    retryDiscovery = false;
                     break;
                 }
         }
-        needsSave = !mainKey.empty();
     }
 
     // A change in resolution, enumeration order or Windows primary is not a new setup.
@@ -54,7 +72,9 @@ struct DisplaySetup {
         return L"Setup-" + std::to_wstring(hash);
     }
 
-    bool assign(vector<Display> &list, const wstring &ini) {
+    bool assign(vector<Display> &list, const wstring &ini, DisplayTopology (*query)() = findPanels) {
+        if (retryDiscovery)
+            discover(query());
         const Display *primary = nullptr, *panel = nullptr;
         vector<wstring> ids;
         for (auto &d : list) {
@@ -78,11 +98,18 @@ struct DisplaySetup {
             return matches.second - matches.first == 1;
         };
         auto source = panel ? panel : (desktop && mainKey.empty() ? primary : nullptr);
-        if (source && mainKey != source->key && unique(*source)) {
-            mainKey = source->key;
-            needsSave = true;
+        if (source && unique(*source)) {
+            if (mainKey != source->key || (panel && (desktop || retryDiscovery))) {
+                mainKey = source->key;
+                needsSave = true;
+            }
+            if (panel) {
+                desktop = false;
+                retryDiscovery = false;
+            }
         }
-        if (needsSave && WritePrivateProfileString(L"Dimmer", L"MainDisplay", mainKey.c_str(), ini.c_str()))
+        if (needsSave && (desktop || WritePrivateProfileString(mainKey.c_str(), L"BuiltIn", L"1", ini.c_str())) &&
+            WritePrivateProfileString(L"Dimmer", L"MainDisplay", mainKey.c_str(), ini.c_str()))
             needsSave = false;
         bool stable = !ids.empty() && ids.size() == list.size() &&
                       std::adjacent_find(ids.begin(), ids.end()) == ids.end();
