@@ -1,0 +1,217 @@
+#pragma once
+
+// Called only by --check, with a private INI and synthetic, zero-area displays.
+void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
+    ini = (dir / L"setups.ini").wstring();
+    bool transparent = shades.transparentTest;
+    shades.transparentTest = true;
+    auto reset = [] {
+        screens.clear();
+        seen.clear();
+        levels.clear();
+        paused.clear();
+        savedShade.clear();
+        savedLight.clear();
+        preferredDisplay.clear();
+        message.clear();
+        selected = 0;
+        profile = lastSlot = -1;
+        idle = autoIdle = profiles = schedule = shadesDirty = offsetsDirty = false;
+        setup = {};
+        hidden = 0;
+        view = {};
+        KillTimer(window, 4);
+        KillTimer(window, 8);
+    };
+    reset();
+    Display book{};
+    book.key = L"DISPLAY\\Book\\Panel";
+    book.name = L"Built-in display";
+    book.identified = book.internal = true;
+    book.hdr = Hdr::Unsupported;
+    book.order = 1000;
+    Display desk = book;
+    desk.key = L"DISPLAY\\Desk\\Monitor";
+    desk.name = L"Desk monitor";
+    desk.primary = true;
+    desk.internal = false;
+    desk.range[Light].value = 77;
+    Display tv = desk;
+    tv.key = L"DISPLAY\\Room\\TV";
+    tv.name = L"Living room TV";
+    tv.primary = false;
+    auto put = [](const wstring &section, const wchar_t *key, const wchar_t *value) {
+        return WritePrivateProfileString(section.c_str(), key, value, ini.c_str()) != FALSE;
+    };
+    expect(put(book.key, L"Shade", L"22") && put(book.key, L"FollowWindows", L"1") &&
+               put(book.key, L"WindowsLevel", L"40") && put(book.key, L"DimOffset", L"-7") &&
+               put(book.key, L"Shade2", L"62") && put(desk.key, L"Shade", L"81") &&
+               put(L"Dimmer", L"Link", L"1"), "seed legacy main, external and linking preferences");
+    restoreSaved({book, desk});
+    auto dockKey = screens[1].dimKey();
+    expect(setup.mainKey == book.key && mainShade() == 53 && shadeFor(screens[1]) == 0 &&
+               !view.linked && offerDim(), "Book wins over Windows primary, external starts clear and unlinked");
+    bool targets = true;
+    for (hidden = 0; hidden < (1 << Parts); ++hidden)
+        for (bool hdr : {false, true}) {
+            layout(hdr, false, true, true);
+            auto b = boxes[InheritDim];
+            targets &= bool(b.w) == shown(Extra);
+            if (!b.w)
+                continue;
+            int end = 28 + sliderSpan(Shade);
+            int y = b.y + b.h / 2;
+            targets &= hit(b.x + 16, y) == InheritDim && hit(end, y) == Shade &&
+                       sliderValue(28, maxShade, Shade) == 0 && sliderValue(end, maxShade, Shade) == maxShade &&
+                       !valueHit(Shade, end, y) && sliderSpan(Shade) + 40 == sliderSpan(Brightness);
+            if (shown(SliderPercentages))
+                targets &= valueHit(Shade, 280, boxes[Shade].y + 10);
+        }
+    expect(targets, "setup question and full shade range coexist in all 32768 appearance and SDR layouts");
+    hidden = 0;
+    auto capture = [&](const wchar_t *name) {
+        arrange();
+        Bitmap bitmap(width, height);
+        {
+            Graphics g(&bitmap);
+            render(g, view, 1);
+        }
+        CLSID png{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e}};
+        return bitmap.Save(name, &png, nullptr) == Ok;
+    };
+    view.light = false;
+    expect(capture(L"Dimmer-new-setup.png") && boxes[InheritDim].w && view.shade == 53,
+           "question available while main display is selected");
+    view.focus = Shade;
+    SendMessage(window, WM_KEYDOWN, VK_TAB, 0);
+    expect(view.focus == InheritDim, "Tab from Extra dim reaches setup question");
+    view.focus = None;
+    selected = 1;
+    view.light = true;
+    hidden = slimMask | (1 << SliderTitles);
+    expect(capture(L"Dimmer-new-slim.png") && view.shade == 0, "slim setup question renders beside clear slider");
+    hidden |= 1 << SliderPercentages;
+    expect(capture(L"Dimmer-new-bare.png"), "title-free setup question without percentages");
+    hidden = 0;
+    idle = true;
+    preset(2, true);
+    expect(effectiveShade(screens[1]) == 0 && levels[dockKey] == 0 && screens[1].range[Light].value == 77 &&
+               requests.empty(), "idle, schedule and app presets skip unanswered displays including hardware");
+    idle = false;
+    applyDimChoice(0, 53, generation);
+    applyDimChoice(IDYES, 53, generation + 1);
+    persist();
+    expect(offerDim() && !shadeFor(screens[1]) &&
+               !GetPrivateProfileInt(dockKey.c_str(), L"Mode", 0, ini.c_str()),
+           "ignoring, dismissing or answering a stale prompt cannot opt in");
+    reset();
+    setup.read(ini);
+    restoreSaved({desk, book});
+    expect(offerDim() && screens[0].dimKey() == dockKey && shadeFor(screens[0]) == 0 && mainShade() == 53,
+           "unanswered setup survives restart and monitor reordering without dimming");
+    pauseShade();
+    applyDimChoice(IDYES, mainShade(), generation);
+    expect(!offerDim() && !shadeFor(screens[0]) && chosenShade(screens[0]) == 53 && !screens[0].follow,
+           "inherit copies the effective Windows shade without resuming or faking a backlight");
+    pauseShade();
+    toggleLink();
+    reset();
+    setup.read(ini);
+    restoreSaved({book, desk});
+    expect(!offerDim() && view.linked && shadeFor(screens[1]) == 53 && screens[1].automatic(),
+           "confirmed choice and link setting persist for this setup");
+    preset(2, true);
+    expect(shadeFor(screens[1]) == 62 && requests.empty() && screens[1].range[Light].value == 77,
+           "inherited preset uses main shade override without a DDC write");
+    screens[0].windowsLevel = 30;
+    restoreKnown({desk});
+    expect(offerDim() && !view.linked && shadeFor(screens[0]) == 0 && mainShade() == 63 &&
+               screens[0].dimKey() != dockKey, "closing the Book starts a separate, clear external-only setup");
+    reset();
+    setup.read(ini);
+    restoreSaved({desk});
+    expect(mainShade() == 63 && setup.mainKey == book.key, "offline main reading and offset survive restart");
+    applyDimChoice(IDNO, mainShade(), generation);
+    restoreKnown({desk});
+    idle = true;
+    expect(!offerDim() && effectiveShade(screens[0]) == 0 && !screens[0].automatic(),
+           "explicit No keeps defaults and dismisses the question for this setup");
+    idle = false;
+    clearShade();
+    restoreKnown({book});
+    expect(mainShade() == 63 && screens[0].follow && screens[0].dimOffset == -7 && !offerDim(),
+           "clearing an external-only setup preserves the Book on return");
+    Display mirror = book;
+    mirror.clone = true;
+    mirror.mirror = L"|Book|TV";
+    restoreKnown({mirror});
+    expect(offerDim() && !shadeFor(screens[0]) && !screens[0].follow && screens[0].dimKey() != book.key,
+           "a mirror reusing the Book ID starts clear");
+    arrange();
+    int y = boxes[Shade].y + 44;
+    SendMessage(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(162, y));
+    arrange();
+    bool atHalf = shadeFor(screens[0]) == 45 && boxes[InheritDim].w;
+    SendMessage(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(296, y));
+    bool atEnd = shadeFor(screens[0]) == maxShade;
+    SendMessage(window, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(76, y));
+    SendMessage(window, WM_LBUTTONUP, 0, MAKELPARAM(76, y));
+    arrange();
+    expect(atHalf && atEnd && shadeFor(screens[0]) == 16 && !boxes[InheritDim].w,
+           "first drag keeps its range until release, then dismisses the question");
+    restoreKnown({book, desk, tv});
+    expect(mainShade() == 63 && !shadeFor(screens[1]) && !shadeFor(screens[2]) && offerDim() && !view.linked,
+           "new three-screen setup inherits neither mirror nor two-screen dimming");
+    selected = 1;
+    adjust(Shade, 24);
+    applyDimChoice(IDYES, mainShade(), generation);
+    expect(shadeFor(screens[1]) == 24 && !screens[1].automatic() && shadeFor(screens[2]) == 63 &&
+               mainShade() == 63, "inherit affects only pending screens, preserving manual choices and main");
+    Job scanResult{generation, {}};
+    scanResult.result = {tv, desk, book};
+    complete(scanResult);
+    expect(!offerDim() && shadeFor(screens[0]) == 63 && shadeFor(screens[1]) == 24 && mainShade() == 63,
+           "full hardware scan agrees with fast restore after reordering");
+    restoreKnown({mirror});
+    expect(shadeFor(screens[0]) == 16 && !offerDim(), "manual mirror choice returns independently");
+    restoreKnown({book, desk});
+    expect(view.linked && mainShade() == 63 && shadeFor(screens[1]) == 62,
+           "original dock and main settings return without cross-setup changes");
+    Display unknown = desk;
+    unknown.identified = false;
+    Job changed{generation, {}};
+    changed.probe = true;
+    changed.serial = serial;
+    changed.result = {unknown};
+    complete(changed);
+    expect(scanning && !shadeFor(screens[0]) && !screens[0].automatic() && shades.windows.empty(),
+           "a probe finding an unknown replacement removes stale shades before hardware replies");
+    worker.cancel(++generation);
+    scanning = false;
+    reset();
+    ini = (dir / L"desktop.ini").wstring();
+    restoreSaved({tv, desk});
+    selected = 1;
+    adjust(Shade, 44);
+    restoreKnown({tv});
+    restoreKnown({desk, tv});
+    expect(setup.mainKey == desk.key && mainShade() == 44 && !shadeFor(screens[1]),
+           "desktop main survives replacement, reconnect and selector order");
+    screens[0].range[Light].value = -1;
+    changeProfile(2);
+    bool protectedPeer = mainShade() == 55 && !shadeFor(screens[1]) && requests.empty();
+    selected = 1;
+    adjust(Shade, 17);
+    restoreKnown({tv});
+    changeProfile(-1);
+    restoreKnown({desk, tv});
+    expect(protectedPeer && mainShade() == 44 && shadeFor(screens[1]) == 17 && requests.empty(),
+           "app profile ending while undocked restores main and keeps independent external edits");
+    reset();
+    followTimer();
+    KillTimer(window, 11);
+    recoveryStep = 0;
+    knownHardware.clear();
+    shades.clear();
+    shades.transparentTest = transparent;
+}

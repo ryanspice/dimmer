@@ -34,6 +34,7 @@ struct Range {
     DWORD raw(int n) const { return low + (1ULL * (high - low) * std::clamp(n, 0, 100) + 50) / 100; }
 };
 enum class Hdr { Unknown, Unsupported, Off, Active, Mirrored, LegacyColor };
+enum class DimChoice { Main, Pending, Manual, Inherited, Unknown };
 struct Display {
     HMONITOR monitor{};
     RECT bounds{}, work{};
@@ -46,6 +47,11 @@ struct Display {
     int windowsLevel = -1, dimOffset = 0;
     bool follow = false;
     int floor = 0, ceiling = 100, midpoint = 50;
+    bool primary{}, internal{};
+    wstring mirror, dimSection;
+    DimChoice choice = DimChoice::Main;
+    const wstring &dimKey() const { return dimSection.empty() ? key : dimSection; }
+    bool automatic() const { return choice == DimChoice::Main || choice == DimChoice::Inherited; }
 };
 
 inline BOOL CALLBACK collect(HMONITOR h, HDC, LPRECT, LPARAM data) {
@@ -54,26 +60,35 @@ inline BOOL CALLBACK collect(HMONITOR h, HDC, LPRECT, LPARAM data) {
     if (!GetMonitorInfo(h, &info))
         return TRUE;
     Display d{h, info.rcMonitor, info.rcWork, info.szDevice, info.szDevice};
+    d.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
     unsigned count = 0;
+    vector<wstring> members;
     for (DWORD index = 0;; ++index) {
         DISPLAY_DEVICEW device{sizeof(device)};
         if (!EnumDisplayDevices(info.szDevice, index, &device, EDD_GET_DEVICE_INTERFACE_NAME))
             break;
         if (!(device.StateFlags & DISPLAY_DEVICE_ACTIVE))
             continue;
-        if (++count > 1)
-            break;
-        if (*device.DeviceString)
+        ++count;
+        if (count == 1 && *device.DeviceString)
             d.name = device.DeviceString;
         wstring id = device.DeviceID;
         // Translate the monitor interface path into the matching WMI instance prefix.
         if (id.starts_with(L"\\\\?\\DISPLAY#") && id.find(L"#{") != wstring::npos) {
-            d.key = id.substr(4, id.find(L"#{") - 4);
-            std::replace(d.key.begin(), d.key.end(), L'#', L'\\');
+            auto key = id.substr(4, id.find(L"#{") - 4);
+            std::replace(key.begin(), key.end(), L'#', L'\\');
+            if (count == 1)
+                d.key = key;
+            members.push_back(std::move(key));
         }
     }
     d.clone = count > 1;
-    d.identified = count > 0 && d.key != info.szDevice;
+    d.identified = count > 0 && count == members.size();
+    if (d.clone && d.identified) {
+        std::sort(members.begin(), members.end());
+        for (auto &member : members)
+            d.mirror += L"|" + member;
+    }
     reinterpret_cast<vector<Display> *>(data)->push_back(d);
     return TRUE;
 }
@@ -235,24 +250,28 @@ struct DisplayTopology {
         UINT32 targetId{};
         wstring gdiName;
         wstring key;
+        bool internal{};
     };
     vector<Path> entries;
     bool valid = false;
-    static DisplayTopology query(const std::atomic<unsigned> *active = nullptr, unsigned generation = 0) {
+    static DisplayTopology query(const std::atomic<unsigned> *active = nullptr, unsigned generation = 0,
+                                 bool findPanel = false) {
         DisplayTopology topo;
         if (isCancelled(active, generation))
             return topo;
         UINT32 n{}, m{};
         vector<DISPLAYCONFIG_PATH_INFO> paths;
         vector<DISPLAYCONFIG_MODE_INFO> modes;
+        // A laptop may first start Dimmer with its lid closed and only a dock active.
+        UINT32 flags = findPanel ? QDC_ALL_PATHS : QDC_ONLY_ACTIVE_PATHS;
         for (int attempt = 0;; ++attempt) {
             if (isCancelled(active, generation))
                 return topo;
-            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &m) != ERROR_SUCCESS || !n)
+            if (GetDisplayConfigBufferSizes(flags, &n, &m) != ERROR_SUCCESS || !n)
                 return topo;
             paths.resize(n);
             modes.resize(m);
-            LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, paths.data(), &m, modes.data(), nullptr);
+            LONG result = QueryDisplayConfig(flags, &n, paths.data(), &m, modes.data(), nullptr);
             if (result == ERROR_SUCCESS)
                 break;
             if (result != ERROR_INSUFFICIENT_BUFFER || attempt >= 2)
@@ -264,11 +283,18 @@ struct DisplayTopology {
                 return topo;
             auto &src = paths[i].sourceInfo;
             auto &dst = paths[i].targetInfo;
+            auto tech = dst.outputTechnology;
+            bool internal = tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
+                            tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS ||
+                            tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
+                            tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
+            if (findPanel && !internal)
+                continue;
             DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
             name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, src.adapterId, src.id};
-            if (DisplayConfigGetDeviceInfo(&name.header))
+            if (!findPanel && DisplayConfigGetDeviceInfo(&name.header))
                 continue;
-            Path entry{dst.adapterId, dst.id, name.viewGdiDeviceName, {}};
+            Path entry{dst.adapterId, dst.id, name.viewGdiDeviceName, {}, internal};
             // A recycled GDI display name must never redirect a write to another target.
             DISPLAYCONFIG_TARGET_DEVICE_NAME monitorName{};
             monitorName.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof monitorName,
@@ -315,6 +341,7 @@ inline int sdrLevel(Display &display, int target = -1, const std::atomic<unsigne
             return -1;
         if (_wcsicmp(entry.key.c_str(), display.key.c_str()))
             continue;
+        display.internal |= entry.internal;
         // GET_ADVANCED_COLOR_INFO_2, also build with SDKs predating the declaration.
         struct Mode {
             DISPLAYCONFIG_DEVICE_INFO_HEADER header;

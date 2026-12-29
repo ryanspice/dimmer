@@ -20,6 +20,7 @@
 #include <wtsapi32.h>
 #include "menu.hpp"
 #include "settings.hpp"
+#include "display_setup.hpp"
 #include "lifecycle.hpp"
 
 namespace {
@@ -34,13 +35,14 @@ DesktopEffect desktopEffect;
 PointerDim pointer;
 int pointerTarget = 0;
 unsigned overlayFailures = 0, pointerFailures = 0;
-bool offsetsDirty = false;
+bool offsetsDirty = false, shadesDirty = false;
 constexpr UINT_PTR pointerTimer = 22, overlayTimer = 23, settingsTimer = 24;
 constexpr wchar_t overlayNote[] = L"Overlay failed. Trying again…";
 constexpr wchar_t fallbackNote[] = L"Settings folder unavailable. Using local settings.";
 bool selfTest = false;
 unsigned trayFailures = 0;
 vector<Display> screens;
+DisplaySetup setup;
 std::map<wstring, int> levels, paused;
 std::map<std::pair<wstring, Channel>, unsigned> requests;
 View view;
@@ -217,7 +219,7 @@ void preferences(const wstring &exe = executablePath(), const wstring &folder = 
     includeBar = read(L"IncludeTaskbar", 1);
     desktopEffect.enabled = !selfTest && read(L"DimSystemPopups", 0) == 1;
     pointer.enabled = !selfTest && read(L"DimPointer", 0) == 1;
-    view.linked = read(L"Link", 0);
+    setup.read(ini);
     autoIdle = read(L"Idle", 0);
     schedule = read(L"Schedule", 0);
     for (int i = 0; i < 3; i++) {
@@ -249,17 +251,28 @@ int chosenShade(const Display &d) {
     if (tracking(d))
         return std::clamp(followBase(d) + d.dimOffset, 0, maxShade);
     auto &source = paused.empty() ? levels : paused;
-    return source.contains(d.key) ? source.at(d.key) : 0;
+    return source.contains(d.dimKey()) ? source.at(d.dimKey()) : 0;
 }
 int shadeFor(const Display &d) { return paused.empty() ? chosenShade(d) : 0; }
+int effectiveShade(const Display &d) {
+    int shade = shadeFor(d);
+    return idle && d.automatic() && paused.empty() ? std::max(idleShade, shade) : shade;
+}
+void manualChoice(Display &d) {
+    if (d.choice == DimChoice::Pending) {
+        d.choice = DimChoice::Manual;
+        shadesDirty = true;
+    }
+}
 // While following Windows, a manual level becomes the offset instead of ending follow mode.
 void setShade(Display &d, int n) {
+    manualChoice(d);
     n = std::clamp(n, 0, maxShade);
     if (tracking(d)) {
         d.dimOffset = n - followBase(d);
         offsetsDirty = true;
     } else
-        levels[d.key] = n;
+        levels[d.dimKey()] = n;
 }
 // A Windows security prompt opens on its own desktop, where no shade applies.
 bool onOwnDesktop() {
@@ -332,8 +345,10 @@ void setFollow(Display &d, bool enabled) {
     if (d.follow == enabled)
         return;
     d.follow = enabled;
-    if (!ini.empty() && !WritePrivateProfileString(d.key.c_str(), L"FollowWindows", enabled ? L"1" : L"0",
-                                                   ini.c_str()))
+    if (enabled)
+        manualChoice(d);
+    if (!ini.empty() && d.choice != DimChoice::Unknown &&
+        !WritePrivateProfileString(d.dimKey().c_str(), L"FollowWindows", enabled ? L"1" : L"0", ini.c_str()))
         message = L"Could not save Windows brightness preference";
     followTimer();
 }
@@ -365,12 +380,9 @@ void apply() {
         shades.clear();
         return;
     }
-    auto effective = levels;
+    std::map<wstring, int> effective;
     for (auto &d : screens)
-        effective[d.key] = shadeFor(d);
-    if (idle)
-        for (auto &d : screens)
-            effective[d.key] = std::max(idleShade, effective[d.key]);
+        effective[d.key] = effectiveShade(d);
     // One pointer serves every display. Use the lightest shade so it never gets lost.
     int lightest = screens.empty() ? 0 : maxShade;
     for (auto &d : screens)
@@ -479,6 +491,7 @@ vector<Display> rebase(const vector<Display> &known, const vector<Display> &curr
                 kept.monitor = n.monitor;
                 kept.bounds = n.bounds;
                 kept.work = n.work;
+                kept.primary = n.primary;
                 next.push_back(std::move(kept));
                 break;
             }
@@ -493,24 +506,61 @@ void keepReadings(vector<Display> &next, const vector<Display> &known) {
             if (n.key == d.key && n.identified && !n.clone && n.instance.empty() && !d.instance.empty() &&
                 n.range[Light].value < 0) {
                 n.instance = d.instance;
+                n.internal |= d.internal;
                 n.windowsLevel = d.windowsLevel;
                 n.name = d.name;
             }
 }
 void persist();
-void restoreKnown(const vector<Display> &current = displays()) {
+void loadLimits(Display &d);
+void saveBeforeScan(const vector<Display> &next) {
+    // Windows brightness events change the reading without moving our slider.
+    // Keep the last one when a panel goes offline, including when switching to a mirror.
+    auto leaving = [&](const Display &d) {
+        return tracking(d) && std::none_of(next.begin(), next.end(), [&](auto &n) {
+            return !n.clone && d.key == n.key;
+        });
+    };
+    if (offsetsDirty || shadesDirty || std::any_of(screens.begin(), screens.end(), leaving))
+        persist();
+}
+void prepareSetup(vector<Display> &list) {
+    setup.assign(list, ini);
+    view.linked = !setup.linkSection.empty() &&
+                  GetPrivateProfileInt(setup.linkSection.c_str(), L"Link", 0, ini.c_str()) != 0;
+}
+void toggleLink() {
+    view.linked = !view.linked;
+    if (!setup.linkSection.empty() &&
+        !WritePrivateProfileString(setup.linkSection.c_str(), L"Link", view.linked ? L"1" : L"0", ini.c_str()))
+        message = L"Could not save link preference";
+}
+void restoreKnown(vector<Display> current = displays()) {
     if (locked)
         return;
     noteScreens();
-    auto next = rebase(seen, current);
-    if (next.empty())
-        return;
-    if (offsetsDirty)
-        persist(); // Only displays in the list get their offsets saved.
+    saveBeforeScan(current);
+    // Match using the full topology, including new screens and mirrors. Never
+    // flash a previous setup's shade while waiting for the hardware scan.
+    keepReadings(current, seen);
+    auto known = rebase(seen, current);
+    prepareSetup(current);
+    for (auto &n : current) {
+        auto it = std::find_if(known.begin(), known.end(), [&](auto &d) {
+            return d.key == n.key && d.dimKey() == n.dimKey() && d.choice == n.choice;
+        });
+        if (it != known.end())
+            n = *it;
+        else {
+            n.order = GetPrivateProfileInt(n.key.c_str(), L"Order", 1000, ini.c_str());
+            loadLimits(n);
+        }
+    }
+    sortByOrder(current);
     auto key = screens.empty() ? preferredDisplay : screens[selected].key;
     if (preferredDisplay.empty())
         preferredDisplay = key;
-    screens = std::move(next);
+    screens = std::move(current);
     selected = 0;
     for (size_t i = 0; i < screens.size(); i++)
         if (screens[i].key == key)
@@ -534,37 +584,55 @@ void rescan() {
 void persist() {
     if (ini.empty())
         return;
-    auto &snapshot = profile >= 0 ? savedShade : (paused.empty() ? levels : paused);
-    for (auto &[key, n] : snapshot)
-        if (!WritePrivateProfileString(key.c_str(), L"Shade", to_wstring(n).c_str(), ini.c_str()))
+    for (auto &d : screens) {
+        if (d.choice == DimChoice::Pending || d.choice == DimChoice::Unknown)
+            continue;
+        auto &key = d.dimKey();
+        auto &snapshot = profile >= 0 && d.automatic() ? savedShade : (paused.empty() ? levels : paused);
+        if (snapshot.contains(key) &&
+            !WritePrivateProfileString(key.c_str(), L"Shade", to_wstring(snapshot.at(key)).c_str(), ini.c_str()))
             message = L"Could not save shade";
-    if (offsetsDirty) {
-        offsetsDirty = false;
-        for (auto &d : screens)
-            if (d.follow && !WritePrivateProfileString(d.key.c_str(), L"DimOffset", to_wstring(d.dimOffset).c_str(),
-                                                       ini.c_str()))
-                message = L"Could not save dim offset";
-    }
-    for (auto &d : screens)
+        if (offsetsDirty && d.follow &&
+            !WritePrivateProfileString(key.c_str(), L"DimOffset", to_wstring(d.dimOffset).c_str(), ini.c_str()))
+            message = L"Could not save dim offset";
         if (tracking(d))
-            WritePrivateProfileString(d.key.c_str(), L"WindowsLevel", to_wstring(d.windowsLevel).c_str(), ini.c_str());
+            WritePrivateProfileString(key.c_str(), L"WindowsLevel", to_wstring(d.windowsLevel).c_str(), ini.c_str());
+        if (d.choice != DimChoice::Main &&
+            !WritePrivateProfileString(key.c_str(), L"Mode", d.choice == DimChoice::Inherited ? L"2" : L"1", ini.c_str()))
+            message = L"Could not save display setup";
+    }
+    offsetsDirty = shadesDirty = false;
 }
-void remember() { SetTimer(window, 8, 400, nullptr); }
-void loadLimits(Display &d) {
-    d.dimOffset = std::clamp(int(GetPrivateProfileInt(d.key.c_str(), L"DimOffset", 0, ini.c_str())), -maxShade, maxShade);
-    d.follow = GetPrivateProfileInt(d.key.c_str(), L"FollowWindows", 0, ini.c_str()) == 1;
+void remember() {
+    shadesDirty = true;
+    SetTimer(window, 8, 400, nullptr);
+}
+void loadDimming(Display &d) {
+    auto &key = d.dimKey();
+    auto &target = paused.empty() ? levels : paused;
+    if (d.choice == DimChoice::Pending || d.choice == DimChoice::Unknown) {
+        d.dimOffset = 0;
+        d.follow = false;
+        target[key] = 0;
+        return;
+    }
+    d.dimOffset = std::clamp(int(GetPrivateProfileInt(key.c_str(), L"DimOffset", 0, ini.c_str())), -maxShade, maxShade);
+    d.follow = GetPrivateProfileInt(key.c_str(), L"FollowWindows", 0, ini.c_str()) == 1;
     if (d.follow && d.identified && !d.clone && d.instance.empty()) {
         // Windows can list the panel late, mostly at sign-in. Use the last saved reading until it does.
-        int saved = GetPrivateProfileInt(d.key.c_str(), L"WindowsLevel", -1, ini.c_str());
+        int saved = GetPrivateProfileInt(key.c_str(), L"WindowsLevel", -1, ini.c_str());
         if (saved >= 0 && saved <= 100) {
             d.instance = L"saved";
             d.windowsLevel = saved;
         }
     }
-    if (!levels.contains(d.key) && !paused.contains(d.key)) {
-        auto &target = paused.empty() ? levels : paused;
-        target[d.key] = std::clamp(int(GetPrivateProfileInt(d.key.c_str(), L"Shade", 0, ini.c_str())), 0, maxShade);
-    }
+    if (!target.contains(key))
+        target[key] = std::clamp(int(GetPrivateProfileInt(key.c_str(), L"Shade", 0, ini.c_str())), 0, maxShade);
+    if (profile >= 0 && d.automatic())
+        savedShade.try_emplace(key, target[key]);
+}
+void loadLimits(Display &d) {
+    loadDimming(d);
     wchar_t alias[128]{};
     if (GetPrivateProfileString(d.key.c_str(), L"Name", L"", alias, 128, ini.c_str()))
         d.name = alias;
@@ -611,7 +679,7 @@ bool probeMatches(const vector<Display> &old, const vector<Display> &next) {
     for (auto &d : old) {
         auto it = std::find_if(next.begin(), next.end(), [&](auto &n) { return n.key == d.key; });
         if (it == next.end() || it->monitor != d.monitor || it->clone != d.clone ||
-            it->identified != d.identified || !EqualRect(&it->bounds, &d.bounds) ||
+            it->identified != d.identified || it->mirror != d.mirror || !EqualRect(&it->bounds, &d.bounds) ||
             !EqualRect(&it->work, &d.work))
             return false;
     }
@@ -715,6 +783,7 @@ void complete(Job &j) {
             return;
         if (!probeMatches(screens, j.result)) {
             rescan();
+            restoreKnown(std::move(j.result));
             return;
         }
         for (auto &d : screens)
@@ -757,11 +826,11 @@ void complete(Job &j) {
             else if (knownHardware.contains(next.key) && !next.clone)
                 lostHardware = true;
         }
-        if (offsetsDirty)
-            persist(); // The reload below reads offsets from disk.
+        saveBeforeScan(j.result);
         noteScreens();
         keepReadings(j.result, seen);
         screens = std::move(j.result);
+        prepareSetup(screens);
         sortDisplays(screens);
         for (auto &d : screens)
             loadLimits(d);
@@ -875,21 +944,27 @@ void adjust(Control control, int n, bool all = false) {
     }
     paint();
 }
-void preset(int i, bool all = false) {
+void preset(int i, bool automatic = false) {
     if (locked || scanning || screens.empty())
         return;
     resumePaused();
     auto index = to_wstring(i);
-    for (auto &d : screens)
-        if (all || view.linked || &d == &screens[selected]) {
-            int shade =
-                GetPrivateProfileInt(d.key.c_str(), (L"Shade" + index).c_str(), presets[i][1], ini.c_str());
+    for (auto &d : screens) {
+        if (automatic ? !d.automatic() : (!view.linked && &d != &screens[selected]))
+            continue;
+        manualChoice(d);
+        auto &source = automatic && d.choice == DimChoice::Inherited ? setup.mainKey : d.key;
+        int shade = GetPrivateProfileInt(source.c_str(), (L"Shade" + index).c_str(), presets[i][1], ini.c_str());
+        levels[d.dimKey()] = std::clamp(shade, 0, maxShade);
+        // Consent covers software dimming only. Hardware writes require the
+        // original main display or an explicit manual adjustment.
+        if (!automatic || d.choice == DimChoice::Main) {
             int light = GetPrivateProfileInt(d.key.c_str(), (L"Brightness" + index).c_str(), presets[i][0],
                                              ini.c_str());
-            levels[d.key] = std::clamp(shade, 0, maxShade);
             writeLevel(d, Light, light);
         }
-    if (profile < 0)
+    }
+    if (profile < 0 || !automatic)
         remember();
     apply();
 }
@@ -897,10 +972,11 @@ void clearShade() {
     for (auto &d : screens)
         setFollow(d, false);
     resumePaused();
-    for (auto &[key, n] : levels)
-        n = 0;
-    for (auto &[key, n] : savedShade)
-        n = 0;
+    for (auto &d : screens) {
+        levels[d.dimKey()] = 0;
+        if (savedShade.contains(d.dimKey()))
+            savedShade[d.dimKey()] = 0;
+    }
     persist();
     idle = false;
     message.clear();
@@ -940,34 +1016,42 @@ int scheduledSlot(SYSTEMTIME t) {
     }
     return slot(t.wHour, t.wMinute);
 }
-void updateProfile() {
-    if (locked || scanning || !paused.empty())
-        return;
-    auto app = foregroundApp();
-    if (app.empty())
-        return;
-    int next = int(GetPrivateProfileInt(L"Profiles", app.c_str(), -1, ini.c_str()));
+void changeProfile(int next) {
     if (next < 0 || next > 2)
         next = -1;
     if (next == profile)
         return;
     if (profile < 0) {
         persist();
-        savedShade = levels;
+        savedShade.clear();
         savedLight.clear();
-        for (auto &d : screens)
-            savedLight[d.key] = d.range[Light].value;
+        for (auto &d : screens) {
+            if (d.automatic())
+                savedShade[d.dimKey()] = levels[d.dimKey()];
+            if (d.choice == DimChoice::Main)
+                savedLight[d.key] = d.range[Light].value;
+        }
     }
     profile = next;
     if (next >= 0)
         preset(next, true);
     else {
-        levels = savedShade;
-        for (auto &d : screens)
-            if (savedLight.contains(d.key) && savedLight[d.key] >= 0)
+        // Restore the main display's baseline even if it disconnected during the profile.
+        for (auto &[key, shade] : savedShade)
+            levels[key] = shade;
+        for (auto &d : screens) {
+            if (d.choice == DimChoice::Main && savedLight.contains(d.key) && savedLight[d.key] >= 0)
                 writeLevel(d, Light, savedLight[d.key]);
+        }
         apply();
     }
+}
+void updateProfile() {
+    if (locked || scanning || !paused.empty())
+        return;
+    auto app = foregroundApp();
+    if (!app.empty())
+        changeProfile(int(GetPrivateProfileInt(L"Profiles", app.c_str(), -1, ini.c_str())));
 }
 void tick() {
     if (locked)
@@ -1036,6 +1120,9 @@ void timers() {
     else
         KillTimer(window, 4);
 }
+bool offerDim() {
+    return std::any_of(screens.begin(), screens.end(), [](auto &d) { return d.choice == DimChoice::Pending; });
+}
 void refreshView() {
     view.note = message;
     view.following = false;
@@ -1076,9 +1163,9 @@ void refreshView() {
                                              : L"Windows backlight";
             if (d.floor || d.ceiling < 100)
                 view.note += L"   ·   " + to_wstring(d.floor) + L"–" + to_wstring(d.ceiling) + L"%";
-            if (schedule)
+            if (schedule && d.automatic())
                 view.note += L"   ·   Scheduled";
-            if (autoIdle)
+            if (autoIdle && d.automatic())
                 view.note += L"   ·   Idle dim";
         }
     }
@@ -1086,6 +1173,8 @@ void refreshView() {
         view.note = L"Reading monitor controls…";
     else if (!requests.empty())
         view.note = L"Adjusting monitor…";
+    else if ((view.hover == InheritDim || view.focus == InheritDim) && offerDim() && editing == None)
+        view.note = L"Use the main display’s dimming on new screens?";
 }
 BYTE monitorOpacity(HMONITOR monitor) {
     for (auto &d : screens) {
@@ -1109,7 +1198,9 @@ void arrange() {
     refreshView();
     if (trayFailures && editing == None)
         view.note = L"Tray unavailable. Retrying… Right-click for Exit.";
-    layout(view.white >= 0, trayFailures || editing != None || !message.empty(), editOffset && view.following);
+    // Keep the thumb under the pointer for the whole first manual adjustment.
+    bool offer = dragging == Shade ? boxes[InheritDim].w != 0 : offerDim();
+    layout(view.white >= 0, trayFailures || editing != None || !message.empty(), editOffset && view.following, offer);
     if (view.about) {
         std::fill_n(boxes, Count, Box{});
         boxes[AboutBack] = {18, 310, 328, 38};
@@ -1209,9 +1300,68 @@ void finishMenu() {
         requestRepair();
     }
 }
+int mainShade() {
+    for (auto &d : screens)
+        if (d.choice == DimChoice::Main)
+            return chosenShade(d);
+    // An external-only setup can still use the last level of the closed Book.
+    for (auto &d : seen)
+        if (d.choice == DimChoice::Main && d.key == setup.mainKey)
+            return chosenShade(d);
+    Display saved{};
+    saved.identified = true;
+    saved.key = setup.mainKey;
+    loadDimming(saved);
+    return chosenShade(saved);
+}
+void applyDimChoice(int answer, int shade, unsigned askedGeneration) {
+    if ((answer != IDYES && answer != IDNO) || locked || scanning || generation != askedGeneration)
+        return;
+    auto &target = paused.empty() ? levels : paused;
+    for (auto &d : screens) {
+        if (d.choice != DimChoice::Pending)
+            continue;
+        d.choice = answer == IDYES ? DimChoice::Inherited : DimChoice::Manual;
+        target[d.dimKey()] = answer == IDYES ? shade : 0;
+        if (profile >= 0 && d.automatic())
+            savedShade[d.dimKey()] = target[d.dimKey()];
+    }
+    persist();
+    apply();
+}
+void askDimChoice() {
+    if (locked || scanning || menuOpen || !offerDim())
+        return;
+    if (setup.mainKey.empty()) {
+        message = L"Connect the main display first to copy its settings.";
+        paint();
+        return;
+    }
+    auto askedGeneration = generation;
+    auto shade = mainShade();
+    wstring name;
+    int count = 0;
+    for (auto &d : screens)
+        if (d.choice == DimChoice::Pending) {
+            ++count;
+            name = d.clone ? L"the mirrored screens" : d.name;
+        }
+    if (count > 1)
+        name = L"the " + to_wstring(count) + L" new displays";
+    auto question = L"Use the main display’s dimming settings for " + name + L" in this setup?\n\n"
+                    L"Choose Yes to start at " + to_wstring(shade) + L"% Extra dim and use the main display’s "
+                    L"schedule, app and idle dimming rules. Hardware brightness stays unchanged.\n\n"
+                    L"Choose No to keep 0% Extra dim with automatic dimming off.";
+    menuOpen = true;
+    auto answer = MessageBoxW(window, question.c_str(), L"Dimmer · New display setup",
+                              MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    finishMenu();
+    applyDimChoice(answer, shade, askedGeneration);
+}
 // WMI and DDC can take seconds at sign-in. Show the saved shade first. The inventory replaces this list.
 void restoreSaved(vector<Display> list = displays()) {
-    std::erase_if(list, [](auto &d) { return !d.identified || d.clone; });
+    prepareSetup(list);
+    std::erase_if(list, [](auto &d) { return !d.identified; });
     sortDisplays(list);
     for (auto &d : list)
         loadLimits(d);
@@ -1243,7 +1393,7 @@ bool retrySettings(const wstring &exe = executablePath(), const wstring &folder 
     savedShade.clear();
     savedLight.clear();
     seen.clear();
-    offsetsDirty = idle = false;
+    offsetsDirty = shadesDirty = idle = false;
     profile = lastSlot = -1;
     if (message == fallbackNote)
         message.clear();
@@ -1336,6 +1486,8 @@ void menu(bool devices) {
             add(SelectDisplay, L"Select display…");
         if (!shown(Linking))
             add(ToggleLink, L"Link displays", view.linked);
+        if (!shown(Extra) && offerDim())
+            add(79, L"Use main display dimming…", false, !scanning);
         add(2, L"Refresh displays");
         if (!screens.empty()) {
             auto &d = screens[selected];
@@ -1378,7 +1530,7 @@ void menu(bool devices) {
             AppendMenu(root, MF_POPUP, UINT_PTR(audio), L"Monitor volume (DDC/CI)");
             add(33, L"Power off selected monitor (DDC/CI)");
         }
-        add(5, L"Schedule presets on all displays", schedule);
+        add(5, L"Schedule presets", schedule);
         HMENU saveMenu = CreatePopupMenu();
         for (int i = 0; i < 3; i++) {
             wstring title = i == 0 ? L"Day" : i == 1 ? L"Evening" : L"Night";
@@ -1514,8 +1666,7 @@ void menu(bool devices) {
         menu(true);
         break;
     case ToggleLink:
-        view.linked = !view.linked;
-        save(L"Link", view.linked);
+        toggleLink();
         break;
     case 38:
         if (!screens.empty()) {
@@ -1529,6 +1680,9 @@ void menu(bool devices) {
         pointer.enabled = !pointer.enabled;
         save(L"DimPointer", pointer.enabled);
         apply();
+        break;
+    case 79:
+        askDimChoice();
         break;
     case 37:
         wheelEnabled = !wheelEnabled;
@@ -1638,6 +1792,9 @@ void menu(bool devices) {
 
 void activate(Control c) {
     switch (c) {
+    case InheritDim:
+        askDimChoice();
+        break;
     case AboutBack:
         openPanel();
         break;
@@ -1650,7 +1807,7 @@ void activate(Control c) {
         if (!follows(d))
             return;
         int next = c == ResetOffset ? 0 : std::clamp(d.dimOffset + (c == MoreDim ? 1 : -1), -maxShade, maxShade);
-        if (!WritePrivateProfileString(d.key.c_str(), L"DimOffset", to_wstring(next).c_str(), ini.c_str())) {
+        if (!WritePrivateProfileString(d.dimKey().c_str(), L"DimOffset", to_wstring(next).c_str(), ini.c_str())) {
             message = L"Could not save dim offset";
             paint();
             return;
@@ -1682,8 +1839,7 @@ void activate(Control c) {
         menu(false);
         break;
     case Link:
-        view.linked = !view.linked;
-        save(L"Link", view.linked);
+        toggleLink();
         paint();
         break;
     case Clear:
@@ -2047,7 +2203,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, h, 0};
         TrackMouseEvent(&e);
         if (dragging != None) {
-            int value = sliderValue(x, dragging == Shade ? maxShade : 100);
+            int value = sliderValue(x, dragging == Shade ? maxShade : 100, dragging);
             if (value != lastDragSample) {
                 lastDragSample = value;
                 adjust(dragging, value);
@@ -2077,7 +2233,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             dragging = c;
             SetCapture(h);
-            lastDragSample = sliderValue(x, c == Shade ? maxShade : 100);
+            lastDragSample = sliderValue(x, c == Shade ? maxShade : 100, c);
             adjust(c, lastDragSample);
         } else
             activate(c);
@@ -2085,6 +2241,8 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
+        if (dragging == Shade)
+            paint();
         dragging = None;
         lastDragSample = -1;
         if (GetCapture() == h)
@@ -2411,6 +2569,8 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProc(h, msg, wp, lp);
 }
+
+#include "display_setup_test.hpp"
 
 int check(bool overlay, bool verifyBacklight) {
     std::ofstream out("Dimmer-check.txt");
@@ -2900,6 +3060,7 @@ int check(bool overlay, bool verifyBacklight) {
     } else {
         expect(false, "create isolated portable test directory");
     }
+    checkDisplaySetups(dir, expect);
     ini.clear();
     Wmi wmi;
     wmi.service.Reset();

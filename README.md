@@ -8,6 +8,8 @@ I wanted the slider back and the taskbar to dim with everything else.
 
 From the tray, adjust each monitor, toggle HDR where supported, or use **Extra dim** when 0% is still too bright. On my Book I use **… → Extra dim follows Windows brightness**.
 
+The Book keeps its settings when you plug in a monitor. New screens start at 0% Extra dim. Click **?** beside the slider to copy the main display’s dimming, or leave them clear.
+
 <img src="docs/screenshots/dark.png" width="260" alt="Dark mode with HDR"> <img src="docs/screenshots/light.png" width="260" alt="Light mode"> <img src="docs/screenshots/slim.png" width="260" alt="Slim mode">
 
 If tray registration fails at startup or after a taskbar restart, Dimmer lifts the shade, keeps your settings and tries again. [Check the local logs](native/README.md#tray-recovery-and-logs) if it keeps happening.

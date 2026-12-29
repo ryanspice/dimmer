@@ -10,6 +10,18 @@ Choose **About Dimmer Native** in the tray menu for credits. [Dimmer by Nelson P
 
 Open **… → Appearance** for Slim mode, a monochrome tray icon that follows the Windows taskbar theme, and separate visibility switches for the popup icon, title, HDR/SDR badge, display selector, sliders, presets, status, link and clear controls. The SDR brightness slider only appears when Windows supplies that control. Slim and normal mode remember their own layouts. Turn off **Slider percentages** to hide values and nits. Turn off **Slider titles** too for shorter, full-width sliders. For precise input, press Tab to focus a slider, type a number and press Enter. The popup title has a separate switch. **Backdrop → Auto (system)** is the default for new and reset settings. It requests Windows’ flyout material when effects are available and uses solid during battery saver. Existing Windows flyout, Mica and solid choices are preserved. Windows theme follows the taskbar theme. The popup uses a solid fallback when system transparency is disabled, in high contrast, in remote sessions or when DWM declines the material. Opening motion respects Windows client-area animation settings. Hide **Three-dot menu** to remove the dots. Right-click the popup or tray icon to reach **Appearance → Reset appearance**. If all controls are hidden, the menu button remains available. The popup matches the active shade and tint on its own monitor. Errors and numeric entry prompts can temporarily show the status line.
 
+## Connecting displays
+
+The Book’s built-in screen keeps its own Extra dim level, Windows brightness setting and offset. On a desktop, Dimmer remembers the first primary display. Changing which screen Windows calls primary leaves that choice in place.
+
+New external screens start at **0% Extra dim** with automatic dimming and linking off. The **?** beside Extra dim is available even when the main display is selected. If you hide that slider, use **… → Use main display dimming**. Nothing pops up when you connect a screen.
+
+- Ignore **?** to keep the defaults and decide later. Choose **No** to keep those defaults and dismiss the question for this setup.
+- Choose **Yes** to copy the main display’s current Extra dim percentage to the unconfigured screens. With the Book closed, Dimmer uses its last saved level. If the Book follows Windows, the copied percentage includes the offset. It does not follow later backlight changes. Inherited displays participate in scheduled, app and idle dimming. Their hardware brightness stays unchanged.
+- To set a different level, select a screen and adjust Extra dim yourself. That screen keeps its manual choice when you answer for the others.
+
+Dimmer remembers each combination of displays separately, including external-only and mirrored setups. Mirrored screens share a single shade while duplicated. Switching back restores your previous settings. Changing a port can give Windows a new monitor ID.
+
 ## Follow Windows brightness
 
 For a built-in panel stuck at full backlight, select the panel and open **… → Extra dim follows Windows brightness**. Dimmer reads brightness through WMI every 1.5 seconds until Windows sends a brightness notification. It then uses the level in each notification, confirms it through WMI a second later, and keeps a 15-second backup check. A missed change restores faster polling. It applies 100 minus the reported percentage, capped at 75% Extra dim before any offset. For example, 38% brightness gives 62% Extra dim. The reading reflects changes exposed by the driver, including automatic adjustments when reported. It does not measure actual panel luminance. If the backlight still works, the additional shade may be too dark.
@@ -51,7 +63,7 @@ For a per-user installer, install NSIS 3 and run `.\native\build-installer.ps1`.
 
 Setup installs to `%LOCALAPPDATA%\Programs\DimmerNative` and adds a Start menu shortcut. Right-click the tray icon to toggle **Start with Windows** later. Exit Dimmer and use Windows **Installed apps** to uninstall. Settings and logs are retained.
 
-Extra dim is restored by display ID. A new configuration starts clear. Schedules and foreground profiles can change hardware levels automatically when enabled. Clear dimming resets saved shades. Pause is temporary.
+Clear dimming resets the shades on the connected displays. Pause is temporary. See [Connecting displays](#connecting-displays) for what happens when you dock or undock.
 
 ## Controls
 
@@ -91,7 +103,7 @@ The lifecycle log rotates at 256 KiB and keeps one backup (`lifecycle.log.1`). I
 
 ## Presets and automation
 
-Day starts at 07:00 with 80% brightness and no shade. Evening starts at 18:00 with 45% brightness and 20% shade. Night starts at 22:00 with 20% brightness and 55% shade. **Save current levels as** replaces a preset using the selected screen. Scheduling is opt-in and targets all displays. Manual adjustments last until the next time boundary or restart. Idle dimming adds a minimum 55% shade after five minutes and restores the previous shade on activity.
+Day starts at 07:00 with 80% brightness and no shade. Evening starts at 18:00 with 45% brightness and 20% shade. Night starts at 22:00 with 20% brightness and 55% shade. **Save current levels as** replaces a preset using the selected screen. Scheduling is opt-in. It sets brightness and shade on the main display and only the shade on screens that inherited its dimming. Manual adjustments on scheduled screens last until the next time boundary or restart. Idle dimming adds a minimum 55% shade after five minutes on the main and inherited screens and restores the previous shade on activity.
 
 Right-click the tray icon and choose **Settings location → Open current folder** to find your settings. **Choose folder** copies your settings into a new settings.ini and switches immediately. If one already exists, Dimmer asks before loading it on the next launch. **Use default on next launch** returns to your original portable or local file. The folder choice stays on this PC.
 
@@ -108,7 +120,8 @@ For portable mode create an empty DimmerNative.ini beside the executable before 
 | [Dimmer] | Set Schedule=1 for automatic presets. Hour0 through Hour2 and Minute0 through Minute2 set ascending local starts. Brightness0 through Brightness2 and Shade0 through Shade2 hold the levels. |
 | [Dimmer] | Solar=1 uses sunrise and sunset for the first two scheduled presets. Supply Latitude100 and Longitude100 as signed hundredths of degrees, east positive. [NOAA equations](https://gml.noaa.gov/grad/solcalc/solareqns.PDF) use the current Windows UTC offset. Missing coordinates, polar conditions or sunset after Night fall back to fixed times. |
 | [Dimmer] | Idle=1 enables IdleMinutes (1–1440) and IdleShade (0–90). Profiles=1 enables foreground rules. |
-| [Profiles] | Map an executable filename to 0 for Day, 1 for Evening or 2 for Night. For example, reader.exe=1. Foreground changes apply the preset to all displays. Dimmer checks again every 15 seconds, or every second if the foreground hook is unavailable. Returning to an unlisted app restores the previous levels, then schedule changes apply. |
+| [Profiles] | Map an executable filename to 0 for Day, 1 for Evening or 2 for Night. For example, reader.exe=1. Foreground changes apply the preset to the main display and the preset shade to screens that inherited its dimming. Dimmer checks again every 15 seconds, or every second if the foreground hook is unavailable. Returning to an unlisted app restores the previous levels, then schedule changes apply. |
+| [Dimmer] and [Setup-…] | MainDisplay holds the main monitor ID. Setup sections remember Link and the separate software shade for each external output. Mode 1 is manual, 2 inherits dimming rules. Unanswered outputs have no saved mode. |
 | [full monitor ID from --List] | Name, Order (lowest first), Shade, FollowWindows, DimOffset (−90 to 90), Minimum, Maximum and Midpoint. Midpoint is the hardware percentage at a logical 50%, from 1 to 99. Two linear segments join 0, midpoint and 100. Limits clamp the logical brightness. VcpCode enables a custom DDC menu (1–255 except power), with 11 steps to VcpMax (default 100). Per-screen Brightness0…2 and Shade0…2 override global presets. |
 | [Hotkeys] | Key1…5 are Windows virtual-key numbers for clear, brightness up/down and shade up/down. Zero disables a binding. Modifiers1…5 use the Windows mask (Alt 1, Ctrl 2, Shift 4, Win 8). Target2…5 accept a full monitor ID or * for all, otherwise use selected/linked displays. |
 

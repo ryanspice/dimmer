@@ -10,7 +10,7 @@ using namespace Gdiplus;
 using std::to_wstring;
 constexpr int width = 364;
 inline int height = 482;
-enum Control { None, HdrButton, Menu, Device, Brightness, WhiteLevel, Shade, Day, Evening, Night, Link, Clear, LessDim, ResetOffset, MoreDim, AboutBack, Count };
+enum Control { None, HdrButton, Menu, Device, Brightness, WhiteLevel, Shade, InheritDim, Day, Evening, Night, Link, Clear, LessDim, ResetOffset, MoreDim, AboutBack, Count };
 struct Box {
     int x, y, w, h;
 };
@@ -21,6 +21,7 @@ constexpr Box full[Count] = {{},
                               {18, 124, 328, 61},
                               {18, 196, 328, 61},
                               {18, 268, 328, 61},
+                              {},
                               {18, 347, 104, 38},
                               {130, 347, 104, 38},
                               {242, 347, 104, 38},
@@ -32,13 +33,17 @@ constexpr int slimMask = (1 << Logo) | (1 << Title) | (1 << Badge) | (1 << Prese
 inline int hidden = 0, normalMask = 0, noteY = 390;
 inline bool mono = false, slim = false;
 inline bool shown(Part part) { return !(hidden & (1 << part)); }
-inline int sliderSpan() { return !shown(SliderTitles) && shown(SliderPercentages) ? 218 : 308; }
 inline Box boxes[Count]{};
+inline int sliderInset(Control c) { return c == Shade && boxes[InheritDim].w ? 40 : 0; }
+inline int sliderSpan(Control c) {
+    return (!shown(SliderTitles) && shown(SliderPercentages) ? 218 : 308) - sliderInset(c);
+}
 inline bool valueHit(Control c, int x, int y) {
     return shown(SliderPercentages) &&
-           (shown(SliderTitles) ? x >= 250 && y < boxes[c].y + 28 : x >= 264);
+           (shown(SliderTitles) ? x >= 250 - sliderInset(c) && y < boxes[c].y + 28
+                                : x >= 264 - sliderInset(c));
 }
-inline void layout(bool available, bool important = false, bool editOffset = false) {
+inline void layout(bool available, bool important = false, bool editOffset = false, bool offerDim = false) {
     std::copy_n(full, Count, boxes);
     bool compact = !shown(Logo) && !shown(Title) && !shown(Badge);
     if (!shown(Badge))
@@ -68,6 +73,11 @@ inline void layout(bool available, bool important = false, bool editOffset = fal
     row(Brightness, shown(Backlight));
     row(WhiteLevel, shown(PaperWhite) && available);
     row(Shade, shown(Extra));
+    if (offerDim && boxes[Shade].w) {
+        auto &b = boxes[Shade];
+        boxes[InheritDim] = {314, b.y + (shown(SliderTitles) ? 28 : (b.h - 32) / 2), 32, 32};
+        b.w -= sliderInset(Shade);
+    }
     if (editOffset) {
         boxes[LessDim] = {18, y, 48, 34};
         boxes[ResetOffset] = {74, y, 216, 34};
@@ -110,8 +120,8 @@ inline Control hit(int x, int y) {
     }
     return None;
 }
-inline int sliderValue(int x, int maximum) {
-    int span = sliderSpan();
+inline int sliderValue(int x, int maximum, Control c = None) {
+    int span = sliderSpan(c);
     return std::clamp(((x - 28) * maximum + span / 2) / span, 0, maximum);
 }
 constexpr DWORD ink = 0xfff3f5f8, muted = 0xffaab5c4, base = 0xff171b23, surface = 0xff242b36,
@@ -231,11 +241,11 @@ inline void render(Graphics &g, const View &v, float scale, bool backdrop = fals
             auto level = value < 0 ? wstring(titles ? L"Unavailable" : L"—") : to_wstring(value) + L"%";
             if (titles && c == WhiteLevel && value >= 0)
                 level += L" · " + to_wstring(80 + 4 * value) + L" nits";
-            label(g, level, {184, b.y + (titles ? 0 : 7), 156, 25}, 15,
+            label(g, level, {184 - sliderInset(c), b.y + (titles ? 0 : 7), 156, 25}, 15,
                   value < 0 ? muted : tint, true, StringAlignmentFar);
         }
         int y = b.y + (titles ? 44 : b.h / 2);
-        int span = sliderSpan();
+        int span = sliderSpan(c);
         capsule(g, {28, y - 3, span, 6}, 3, raised);
         if (value < 0)
             return;
@@ -249,6 +259,10 @@ inline void render(Graphics &g, const View &v, float scale, bool backdrop = fals
     slider(Brightness, L"Brightness", v.brightness, 100, amber);
     slider(WhiteLevel, L"SDR brightness", v.white, 100, violet);
     slider(Shade, v.following ? L"Extra dim · Windows" : L"Extra dim", v.shade, maxShade, blue);
+    if (boxes[InheritDim].w) {
+        button(InheritDim, surface);
+        label(g, L"?", boxes[InheritDim], 18, blue, true, StringAlignmentCenter);
+    }
     if (boxes[ResetOffset].w) {
         for (auto c : {LessDim, ResetOffset, MoreDim})
             button(c, surface);
