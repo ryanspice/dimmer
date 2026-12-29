@@ -1,4 +1,4 @@
-# Dimmer Native 1.1.2 for Windows
+# Dimmer Native 1.2.0 for Windows
 
 A standalone x64 Windows tray utility. The native build runs independently of the existing WinUI project. Use one dimming app at a time to avoid stacking shades. Exit other brightness schedulers before testing this one's schedule.
 
@@ -46,7 +46,7 @@ Pause, Clear, lock and exit bring your originals back, and so does a Windows sec
 
 ## Install on Windows
 
-Get the installer, standalone executable and SHA-256 checksums from [Windows releases](https://github.com/ryanspice/dimmer/releases). Check the version on the release page or [build 1.1.2](#build-and-launch) from this source. The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
+Get the installer, standalone executable and SHA-256 checksums from [Windows releases](https://github.com/ryanspice/dimmer/releases). Check the version on the release page or [build 1.2.0](#build-and-launch) from this source. The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
 
 ## Build and launch
 
