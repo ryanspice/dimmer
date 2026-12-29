@@ -228,6 +228,25 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
     reloaded.read(file);
     expect(failed && written && reloaded.mainKey == desk.key, "failed main identity save retries on rescan");
     reset();
+    ini = (dir / L"resume.ini").wstring();
+    restoreSaved({book});
+    adjust(Shade, 31);
+    view.focus = Shade;
+    SendMessage(window, WM_KEYDOWN, '6', 0);
+    SendMessage(window, WM_KEYDOWN, '5', 0);
+    bool typed = editing == Shade && digits == L"65";
+    Job oldScan{generation, {}};
+    oldScan.result = {book};
+    resumeDisplays({desk});
+    SendMessage(window, WM_KEYDOWN, VK_RETURN, 0);
+    expect(typed && editing == None && digits.empty() && offerDim() && !shadeFor(screens[0]),
+           "typed shade cannot be applied to a new external screen before the scan finishes");
+    complete(oldScan);
+    expect(scanning && screens.size() == 1 && screens[0].key == desk.key && offerDim() &&
+               !shadeFor(screens[0]) && mainShade() == 31,
+           "late scan from before resume cannot put the main shade back over a new external screen");
+    scanning = false;
+    reset();
     followTimer();
     KillTimer(window, 11);
     recoveryStep = 0;

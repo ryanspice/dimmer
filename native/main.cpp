@@ -541,6 +541,7 @@ void toggleLink() {
 void restoreKnown(vector<Display> current = displays()) {
     if (locked)
         return;
+    endEntry();
     noteScreens();
     saveBeforeScan(current);
     // Match using the full topology, including new screens and mirrors. Never
@@ -569,6 +570,12 @@ void restoreKnown(vector<Display> current = displays()) {
         if (screens[i].key == key)
             selected = i;
     apply();
+}
+void resumeDisplays(vector<Display> current = displays()) {
+    // A second resume notification can arrive after the first scan has already started.
+    // Its result belongs to the previous layout, even if no suspend was delivered.
+    invalidateInventory();
+    restoreKnown(std::move(current));
 }
 void rescan() {
     if (locked)
@@ -1370,6 +1377,7 @@ void askDimChoice() {
 }
 // WMI and DDC can take seconds at sign-in. Show the saved shade first. The inventory replaces this list.
 void restoreSaved(vector<Display> list = displays()) {
+    endEntry();
     prepareSetup(list);
     std::erase_if(list, [](auto &d) { return !d.identified; });
     sortDisplays(list);
@@ -2446,7 +2454,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             lifecycle::record("resume");
             if (!locked && !restoreStarted)
                 restoreStarted = GetTickCount64();
-            restoreKnown();
+            resumeDisplays();
             SetTimer(h, 2, 750, nullptr);
             timers();
         }
