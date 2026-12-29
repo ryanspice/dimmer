@@ -18,12 +18,13 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
         profile = -1;
         profiled.clear();
         scheduledSlots.clear();
-        idle = autoIdle = profiles = schedule = shadesDirty = offsetsDirty = false;
+        idle = autoIdle = profiles = schedule = shadesDirty = false;
         setup = {};
         hidden = 0;
         view = {};
         KillTimer(window, 4);
         KillTimer(window, 8);
+        KillTimer(window, saveRetryTimer);
     };
     reset();
     Display book{};
@@ -290,6 +291,94 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
     inventory({book});
     inventory({tv, unknown, book});
     expect(!shadeFor(screens[1]) && !offerDim(), "recycled display number starts clear after a disconnect");
+
+    // Lose the entire settings directory, including during a scan and a dock change.
+    reset();
+    ini = (dir / L"writes.ini").wstring();
+    auto writable = ini;
+    auto panel = book;
+    panel.instance = L"internal";
+    panel.windowsLevel = 60;
+    restoreSaved({panel, desk});
+    setFollow(screens[0], true);
+    auto external = screens[1].dimKey();
+    ini = (dir / L"missing" / L"writes.ini").wstring();
+    adjust(Shade, 58);
+    selected = 1;
+    adjust(Shade, 27);
+    persist();
+    bool queued = !setup.pending.empty() && KillTimer(window, saveRetryTimer);
+    inventory({panel, desk});
+    expect(queued && screens[0].follow && screens[0].dimOffset == 18 && mainShade() == 58,
+           "an unsaved Windows offset survives a scan while the settings file is unavailable");
+    expect(!offerDim() && screens[1].choice == DimChoice::Manual && shadeFor(screens[1]) == 27,
+           "an unsaved manual choice survives a scan without restoring the setup question");
+    setFollow(screens[0], false);
+    selected = 1;
+    adjust(Shade, 32);
+    inventory({panel, tv});
+    expect(!screens[0].follow && offerDim() && shadeFor(screens[1]) == 0 &&
+               screens[1].dimKey() != external && !setup.pending.empty(),
+           "failed follow change survives and outstanding writes never dim another dock");
+    inventory({});
+    ini = writable;
+    SendMessage(window, WM_TIMER, saveRetryTimer, 0);
+    expect(setup.pending.empty() && GetPrivateProfileInt(book.key.c_str(), L"DimOffset", 0, ini.c_str()) == 18 &&
+               !GetPrivateProfileInt(book.key.c_str(), L"FollowWindows", 1, ini.c_str()) &&
+               GetPrivateProfileInt(external.c_str(), L"Mode", 0, ini.c_str()) == 1 &&
+               GetPrivateProfileInt(external.c_str(), L"Shade", 0, ini.c_str()) == 32,
+           "retry saves the latest changes under the original sections with all displays disconnected");
+    reset();
+    setup.read(ini);
+    restoreSaved({panel, desk});
+    expect(!screens[0].follow && !offerDim() && shadeFor(screens[1]) == 32,
+           "recovered settings survive restart and reconnect");
+
+    reset();
+    ini = (dir / L"preview.ini").wstring();
+    setup.mainKey = book.key;
+    setup.desktop = false;
+    put(book.key, L"Shade", L"29");
+    restoreSaved({desk});
+    auto preview = dimOffer();
+    bool untouched = !levels.contains(book.key) && preview.shade == 29;
+    pauseShade();
+    preview = dimOffer();
+    expect(untouched && !paused.contains(book.key) && preview.shade == 29,
+           "previewing a closed panel leaves the active and paused snapshots unchanged");
+    pauseShade();
+    put(book.key, L"Shade", L"42");
+    inventory({book, desk});
+    expect(mainShade() == 42 && offerDim() && !shadeFor(screens[1]),
+           "returning panel reads a newer saved shade after an unanswered preview");
+
+    auto offer = dimOffer();
+    dragging = Shade;
+    SendMessage(window, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
+    SendMessage(window, WM_TIMER, 12, 0);
+    expect(dragging == Shade && !scanning && offer.scan == generation && KillTimer(window, 12),
+           "a device event defers the layout probe until the slider is released");
+    dragging = None;
+    Job command{generation, desk.key, Light, 39};
+    accept(command, 192);
+    requests[{desk.key, Light}] = 11;
+    SendMessage(window, WM_DEVICECHANGE, DBT_DEVICEARRIVAL, 0);
+    expect(requests.contains({desk.key, Light}) && receiptState(192) == 0 && KillTimer(window, 12),
+           "device arrival preserves an outstanding hardware command");
+    requests.clear();
+    receipts.erase(192);
+    menuOpen = true;
+    SendMessage(window, WM_DEVICECHANGE, DBT_DEVICEREMOVECOMPLETE, 0);
+    menuOpen = false;
+    bool scheduled = KillTimer(window, 12);
+    Job same{generation, {}};
+    same.probe = true;
+    same.serial = serial;
+    same.result = {book, desk};
+    complete(same);
+    applyDimChoice(IDYES, offer);
+    expect(scheduled && !scanning && generation == offer.scan && !offerDim() && shadeFor(screens[1]) == 42,
+           "a device notification with the same layout leaves the inheritance prompt valid");
 
     reset();
     ini = (dir / L"schedule.ini").wstring();

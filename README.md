@@ -1,6 +1,6 @@
 # Dimmer
 
-[![Windows source v1.2.0](https://img.shields.io/badge/Windows_source-v1.2.0-7454bc)](native/README.md) · **[Windows x64 downloads](https://github.com/ryanspice/dimmer/releases/latest)** · [All tags](https://github.com/ryanspice/dimmer/tags) · [Main branch ZIP](https://github.com/ryanspice/dimmer/archive/refs/heads/main.zip)
+[![Windows source v1.2.1](https://img.shields.io/badge/Windows_source-v1.2.1-7454bc)](native/README.md) · **[Windows x64 downloads](https://github.com/ryanspice/dimmer/releases/latest)** · [All tags](https://github.com/ryanspice/dimmer/tags) · [Main branch ZIP](https://github.com/ryanspice/dimmer/archive/refs/heads/main.zip)
 
 I bought a Surface Book with a broken backlight. The Windows brightness slider moved. The screen stayed bright.
 

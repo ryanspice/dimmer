@@ -1,6 +1,7 @@
 #pragma once
 #include "hardware.hpp"
 #include <cwctype>
+#include <map>
 
 // Hardware requests always use Display::key. Only software dimming and linking
 // are scoped to the set of connected outputs. The main display keeps its old INI section.
@@ -8,6 +9,23 @@ struct DisplaySetup {
     wstring mainKey, linkSection = L"Dimmer";
     bool desktop = true;
     bool needsSave = false, retryDiscovery = false;
+
+    // Keep failed writes under their original INI section, even after a dock is
+    // disconnected. Reading a different settings file resets this entire setup.
+    std::map<std::pair<wstring, wstring>, int> pending;
+    int value(const wstring &ini, const wstring &section, const wchar_t *field, int fallback = 0) const {
+        auto it = pending.find({section, field});
+        return it != pending.end() ? it->second : int(GetPrivateProfileInt(section.c_str(), field, fallback, ini.c_str()));
+    }
+    bool flush(const wstring &ini) {
+        if (!ini.empty())
+            std::erase_if(pending, [&](const auto &entry) {
+                const auto &[section, field] = entry.first;
+                return WritePrivateProfileString(section.c_str(), field.c_str(), std::to_wstring(entry.second).c_str(),
+                                                 ini.c_str()) != FALSE;
+            });
+        return pending.empty();
+    }
 
     static DisplayTopology findPanels() { return DisplayTopology::query(nullptr, 0, true); }
     void discover(const DisplayTopology &panels) {
@@ -128,7 +146,7 @@ struct DisplaySetup {
             } else {
                 auto index = std::lower_bound(ids.begin(), ids.end(), identity(d)) - ids.begin();
                 d.dimSection = linkSection + L"-" + std::to_wstring(index);
-                auto mode = GetPrivateProfileInt(d.dimKey().c_str(), L"Mode", 0, ini.c_str());
+                auto mode = value(ini, d.dimKey(), L"Mode");
                 d.choice = mode == 2 ? DimChoice::Inherited : mode == 1 ? DimChoice::Manual : DimChoice::Pending;
             }
         }

@@ -1,4 +1,4 @@
-# Dimmer Native 1.2.0 for Windows
+# Dimmer Native 1.2.1 for Windows
 
 A standalone x64 Windows tray utility. The native build runs independently of the existing WinUI project. Use one dimming app at a time to avoid stacking shades. Exit other brightness schedulers before testing this one's schedule.
 
@@ -14,7 +14,7 @@ Open **… → Appearance** for Slim mode, a monochrome tray icon that follows t
 
 The Book’s built-in screen keeps its own Extra dim level, Windows brightness setting and offset. On a desktop, Dimmer remembers the first primary display. Changing which screen Windows calls primary leaves that choice in place.
 
-**Upgrading from 1.1.x** keeps the main display’s settings. Other screens start clear the first time you use each setup in 1.2.0, even if you previously saved a shade for them. Their old monitor settings remain in the INI.
+**Upgrading from 1.1.x** keeps the main display’s settings. Other screens start clear the first time you use each setup in 1.2.x, even if you previously saved a shade for them. Their old monitor settings remain in the INI. Upgrading from 1.2.0 keeps your existing choices for each setup.
 
 New external screens start at **0% Extra dim** with automatic dimming and linking off. The **?** beside Extra dim is available even when the main display is selected. If you hide that slider, use **… → Use main display dimming**. Nothing pops up when you connect a screen.
 
@@ -54,7 +54,7 @@ Pause, Clear, lock and exit bring your originals back, and so does a Windows sec
 
 ## Install on Windows
 
-Get the installer, standalone executable and SHA-256 checksums from [Windows releases](https://github.com/ryanspice/dimmer/releases). Check the version on the release page or [build 1.2.0](#build-and-launch) from this source. The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
+Get the installer, standalone executable and SHA-256 checksums from [Windows releases](https://github.com/ryanspice/dimmer/releases). Check the version on the release page or [build 1.2.1](#build-and-launch) from this source. The binaries are unsigned. Exit any running copy first. If you use a portable DimmerNative.ini beside the old executable, copy it beside the new one before launching to keep those settings.
 
 ## Build and launch
 
@@ -115,7 +115,9 @@ Day starts at 07:00 with 80% brightness and no shade. Evening starts at 18:00 wi
 
 Right-click the tray icon and choose **Settings location → Open current folder** to find your settings. **Choose folder** copies your settings into a new settings.ini and switches immediately. If one already exists, Dimmer asks before loading it on the next launch. **Use default on next launch** returns to your original portable or local file. The folder choice stays on this PC.
 
-For OneDrive, choose a separate folder per computer, such as `OneDrive\Dimmer\Laptop`. Keep it available offline. Sharing one file between running copies can overwrite changes. If Dimmer cannot read the chosen file at startup, it uses the portable or local file, checks every five seconds for ten minutes and switches when the chosen file is ready. After that, restart Dimmer to load it.
+For OneDrive, choose a separate folder per computer, such as `OneDrive\Dimmer\Laptop`. Keep it available offline. Sharing one file between running copies can overwrite changes. If your chosen folder is unavailable at startup, Dimmer uses the portable or local file and checks the folder every five seconds for up to ten minutes. It waits for you to unlock Windows and finish any open menu, prompt or slider adjustment before switching.
+
+If a dimming change fails to save, leave Dimmer running while the folder recovers. Dimmer keeps the change in memory and retries even if the display disconnects. Unsaved changes can be lost if you exit while the file is still unavailable.
 
 By default, preferences live in `%LOCALAPPDATA%\DimmerNative\settings.ini`. To customize the schedule, exit first and set Hour0, Hour1 and Hour2 under [Dimmer] to ascending whole hours from 0 through 23. Invalid sequences use the defaults. Display limits are keyed by the Windows monitor interface path. Changing ports or adapters can change that identity.
 
