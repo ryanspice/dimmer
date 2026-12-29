@@ -25,6 +25,8 @@ Exit Dimmer before upgrading. The installer is unsigned. Choose **Start with Win
 
 [Windows guide](native/README.md) · [macOS and Linux previews](native/desktop/README.md) · [Original WinUI source preview **0.1.0**](Dimmer.csproj)
 
+The original WinUI preview has [basic tray recovery and desktop checks](docs/Windows-verification.md). Use Dimmer Native for the per-display settings above.
+
 Thanks to Nelson Pires for [Dimmer](https://www.nelsonpires.com/software/dimmer) and Alexander Frangos for [Twinkle Tray](https://twinkletray.com/).
 
 ## More of my projects

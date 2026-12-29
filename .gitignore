@@ -1,3 +1,5 @@
 /bin/
 /obj/
 /.ai/
+/tests/bin/
+/tests/obj/

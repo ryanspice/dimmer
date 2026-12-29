@@ -17,15 +17,22 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        bool verify = Array.IndexOf(args, "--verify-hidden") >= 0;
         using var owner = new Mutex(true, @"Local\Canopy.Dimmer", out bool first);
-        if (!first) return;
-        WinRT.ComWrappersSupport.InitializeComWrappers();
-        Application.Start(initialization =>
+        if (!first)
         {
+            if (verify) Environment.ExitCode = 3; // A duplicate did not run the probe.
+            return;
+        }
+
+        WinRT.ComWrappersSupport.InitializeComWrappers();
+        Startup.Run(ready => Application.Start(initialization =>
+        {
+            ready();
             SynchronizationContext.SetSynchronizationContext(
                 new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
-            _ = new App(Array.Exists(args, value => value == "--verify-hidden"));
-        });
+            _ = new App(verify);
+        }), verify, BasicTray.Run);
     }
 }
 
@@ -70,16 +77,8 @@ public partial class App : Application
             }
             return;
         }
-        tray = new Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "Dimmer", Visible = true };
-        var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("Open Dimmer", null, (_, _) => queue.TryEnqueue(Toggle));
-        menu.Items.Add("Clear dimming", null, (_, _) => queue.TryEnqueue(Reset));
-        menu.Items.Add("Exit", null, (_, _) => queue.TryEnqueue(Shutdown));
-        tray.ContextMenuStrip = menu;
-        tray.MouseClick += (_, e) =>
-        {
-            if (e.Button == Forms.MouseButtons.Left) queue.TryEnqueue(Toggle);
-        };
+        tray = TrayMenu.Create("Dimmer", () => queue.TryEnqueue(Toggle),
+            () => queue.TryEnqueue(Reset), () => queue.TryEnqueue(Shutdown));
         shell = new ShellBroadcasts(RefreshDisplay);
         SystemEvents.DisplaySettingsChanged += DisplayChanged;
         SystemEvents.PowerModeChanged += PowerChanged;
@@ -203,12 +202,7 @@ public partial class App : Application
         SystemEvents.SessionSwitch -= SessionChanged;
         shell?.Dispose();
         layer.Dispose();
-        if (tray is not null)
-        {
-            tray.Visible = false;
-            tray.ContextMenuStrip?.Dispose();
-            tray.Dispose();
-        }
+        TrayMenu.Remove(tray);
         panel?.Close();
         Exit();
     }
