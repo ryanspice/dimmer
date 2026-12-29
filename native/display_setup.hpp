@@ -7,6 +7,7 @@
 struct DisplaySetup {
     wstring mainKey, linkSection = L"Dimmer";
     bool desktop = true;
+    bool needsSave = false;
 
     void read(const wstring &ini) {
         *this = {};
@@ -34,8 +35,7 @@ struct DisplaySetup {
                     break;
                 }
         }
-        if (!mainKey.empty())
-            WritePrivateProfileString(L"Dimmer", L"MainDisplay", mainKey.c_str(), ini.c_str());
+        needsSave = !mainKey.empty();
     }
 
     // A change in resolution, enumeration order or Windows primary is not a new setup.
@@ -54,7 +54,7 @@ struct DisplaySetup {
         return L"Setup-" + std::to_wstring(hash);
     }
 
-    void assign(vector<Display> &list, const wstring &ini) {
+    bool assign(vector<Display> &list, const wstring &ini) {
         const Display *primary = nullptr, *panel = nullptr;
         vector<wstring> ids;
         for (auto &d : list) {
@@ -72,17 +72,24 @@ struct DisplaySetup {
             if (d.primary)
                 primary = &d;
         }
-        auto source = panel ? panel : (desktop && mainKey.empty() ? primary : nullptr);
-        if (source && mainKey != source->key) {
-            mainKey = source->key;
-            WritePrivateProfileString(L"Dimmer", L"MainDisplay", mainKey.c_str(), ini.c_str());
-        }
         std::sort(ids.begin(), ids.end());
+        auto unique = [&](const Display &d) {
+            auto matches = std::equal_range(ids.begin(), ids.end(), identity(d));
+            return matches.second - matches.first == 1;
+        };
+        auto source = panel ? panel : (desktop && mainKey.empty() ? primary : nullptr);
+        if (source && mainKey != source->key && unique(*source)) {
+            mainKey = source->key;
+            needsSave = true;
+        }
+        if (needsSave && WritePrivateProfileString(L"Dimmer", L"MainDisplay", mainKey.c_str(), ini.c_str()))
+            needsSave = false;
         bool stable = !ids.empty() && ids.size() == list.size() &&
                       std::adjacent_find(ids.begin(), ids.end()) == ids.end();
         linkSection = stable ? section(ids) : L"";
         for (auto &d : list) {
-            if (d.identified && !d.clone && !mainKey.empty() && !_wcsicmp(d.key.c_str(), mainKey.c_str())) {
+            if (d.identified && !d.clone && !mainKey.empty() && !_wcsicmp(d.key.c_str(), mainKey.c_str()) &&
+                unique(d)) {
                 d.dimSection.clear();
                 d.choice = DimChoice::Main;
                 if (list.size() == 1)
@@ -98,5 +105,6 @@ struct DisplaySetup {
                 d.choice = mode == 2 ? DimChoice::Inherited : mode == 1 ? DimChoice::Manual : DimChoice::Pending;
             }
         }
+        return !needsSave;
     }
 };

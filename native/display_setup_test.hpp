@@ -98,19 +98,26 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
     expect(effectiveShade(screens[1]) == 0 && levels[dockKey] == 0 && screens[1].range[Light].value == 77 &&
                requests.empty(), "idle, schedule and app presets skip unanswered displays including hardware");
     idle = false;
-    applyDimChoice(0, 53, generation);
-    applyDimChoice(IDYES, 53, generation + 1);
+    auto stale = dimOffer();
+    applyDimChoice(0, stale);
+    ++stale.scan;
+    applyDimChoice(IDYES, stale);
     persist();
     expect(offerDim() && !shadeFor(screens[1]) &&
                !GetPrivateProfileInt(dockKey.c_str(), L"Mode", 0, ini.c_str()),
            "ignoring, dismissing or answering a stale prompt cannot opt in");
+    auto oldDock = dimOffer();
+    restoreKnown({book, tv});
+    applyDimChoice(IDYES, oldDock);
+    expect(offerDim() && generation == oldDock.scan && !shadeFor(screens[1]),
+           "a prompt cannot dim a different dock during fast resume before the next scan");
     reset();
     setup.read(ini);
     restoreSaved({desk, book});
     expect(offerDim() && screens[0].dimKey() == dockKey && shadeFor(screens[0]) == 0 && mainShade() == 53,
            "unanswered setup survives restart and monitor reordering without dimming");
     pauseShade();
-    applyDimChoice(IDYES, mainShade(), generation);
+    applyDimChoice(IDYES, dimOffer());
     expect(!offerDim() && !shadeFor(screens[0]) && chosenShade(screens[0]) == 53 && !screens[0].follow,
            "inherit copies the effective Windows shade without resuming or faking a backlight");
     pauseShade();
@@ -131,7 +138,7 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
     setup.read(ini);
     restoreSaved({desk});
     expect(mainShade() == 63 && setup.mainKey == book.key, "offline main reading and offset survive restart");
-    applyDimChoice(IDNO, mainShade(), generation);
+    applyDimChoice(IDNO, dimOffer());
     restoreKnown({desk});
     idle = true;
     expect(!offerDim() && effectiveShade(screens[0]) == 0 && !screens[0].automatic(),
@@ -164,7 +171,7 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
            "new three-screen setup inherits neither mirror nor two-screen dimming");
     selected = 1;
     adjust(Shade, 24);
-    applyDimChoice(IDYES, mainShade(), generation);
+    applyDimChoice(IDYES, dimOffer());
     expect(shadeFor(screens[1]) == 24 && !screens[1].automatic() && shadeFor(screens[2]) == 63 &&
                mainShade() == 63, "inherit affects only pending screens, preserving manual choices and main");
     Job scanResult{generation, {}};
@@ -207,6 +214,19 @@ void checkDisplaySetups(const std::filesystem::path &dir, auto expect) {
     restoreKnown({desk, tv});
     expect(protectedPeer && mainShade() == 44 && shadeFor(screens[1]) == 17 && requests.empty(),
            "app profile ending while undocked restores main and keeps independent external edits");
+    restoreKnown({desk, desk});
+    expect(!screens[0].automatic() && !screens[1].automatic() && shades.windows.empty(),
+           "duplicate monitor IDs cannot reuse the main display's shade");
+    restoreKnown({desk});
+    expect(mainShade() == 44, "main shade survives an ambiguous scan");
+    DisplaySetup retry;
+    vector<Display> one{desk};
+    bool failed = !retry.assign(one, (dir / L"missing" / L"retry.ini").wstring());
+    auto file = (dir / L"retry.ini").wstring();
+    bool written = retry.assign(one, file);
+    DisplaySetup reloaded;
+    reloaded.read(file);
+    expect(failed && written && reloaded.mainKey == desk.key, "failed main identity save retries on rescan");
     reset();
     followTimer();
     KillTimer(window, 11);

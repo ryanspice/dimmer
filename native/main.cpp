@@ -525,7 +525,10 @@ void saveBeforeScan(const vector<Display> &next) {
         persist();
 }
 void prepareSetup(vector<Display> &list) {
-    setup.assign(list, ini);
+    if (!setup.assign(list, ini))
+        message = L"Could not save the main display. Will retry.";
+    else if (message == L"Could not save the main display. Will retry.")
+        message.clear();
     view.linked = !setup.linkSection.empty() &&
                   GetPrivateProfileInt(setup.linkSection.c_str(), L"Link", 0, ini.c_str()) != 0;
 }
@@ -1314,15 +1317,23 @@ int mainShade() {
     loadDimming(saved);
     return chosenShade(saved);
 }
-void applyDimChoice(int answer, int shade, unsigned askedGeneration) {
-    if ((answer != IDYES && answer != IDNO) || locked || scanning || generation != askedGeneration)
+struct DimOffer {
+    unsigned scan;
+    wstring section, source;
+    int shade;
+};
+DimOffer dimOffer() { return {generation, setup.linkSection, setup.mainKey, mainShade()}; }
+void applyDimChoice(int answer, const DimOffer &offer) {
+    // The modal loop can process a fast resume before the next hardware scan starts.
+    if ((answer != IDYES && answer != IDNO) || locked || scanning || generation != offer.scan ||
+        offer.section != setup.linkSection || offer.source != setup.mainKey)
         return;
     auto &target = paused.empty() ? levels : paused;
     for (auto &d : screens) {
         if (d.choice != DimChoice::Pending)
             continue;
         d.choice = answer == IDYES ? DimChoice::Inherited : DimChoice::Manual;
-        target[d.dimKey()] = answer == IDYES ? shade : 0;
+        target[d.dimKey()] = answer == IDYES ? offer.shade : 0;
         if (profile >= 0 && d.automatic())
             savedShade[d.dimKey()] = target[d.dimKey()];
     }
@@ -1337,8 +1348,7 @@ void askDimChoice() {
         paint();
         return;
     }
-    auto askedGeneration = generation;
-    auto shade = mainShade();
+    auto offer = dimOffer();
     wstring name;
     int count = 0;
     for (auto &d : screens)
@@ -1349,14 +1359,14 @@ void askDimChoice() {
     if (count > 1)
         name = L"the " + to_wstring(count) + L" new displays";
     auto question = L"Use the main display’s dimming settings for " + name + L" in this setup?\n\n"
-                    L"Choose Yes to start at " + to_wstring(shade) + L"% Extra dim and use the main display’s "
+                    L"Choose Yes to start at " + to_wstring(offer.shade) + L"% Extra dim and use the main display’s "
                     L"schedule, app and idle dimming rules. Hardware brightness stays unchanged.\n\n"
                     L"Choose No to keep 0% Extra dim with automatic dimming off.";
     menuOpen = true;
     auto answer = MessageBoxW(window, question.c_str(), L"Dimmer · New display setup",
                               MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
     finishMenu();
-    applyDimChoice(answer, shade, askedGeneration);
+    applyDimChoice(answer, offer);
 }
 // WMI and DDC can take seconds at sign-in. Show the saved shade first. The inventory replaces this list.
 void restoreSaved(vector<Display> list = displays()) {
@@ -3107,6 +3117,26 @@ int check(bool overlay, bool verifyBacklight) {
     expect(shellPidCache().empty(), "shell PID cache clears cleanly");
     screens = scan(wmi);
     expect(!screens.empty(), "monitor inventory");
+    {
+        // Exercise first-launch discovery on this machine without using its live preferences.
+        auto file = (dir / L"connected-displays.ini").wstring();
+        DisplaySetup machine;
+        machine.read(file);
+        auto early = displays(), actual = screens;
+        bool ok = machine.assign(early, file) && machine.assign(actual, file);
+        int mains = 0, pending = 0;
+        for (auto &d : actual) {
+            mains += d.choice == DimChoice::Main;
+            pending += d.choice == DimChoice::Pending;
+            if (d.clone || !d.identified)
+                ok &= !d.automatic();
+            if (!d.clone && d.identified && (d.internal || !d.instance.empty()) && actual.size() == 1)
+                ok &= d.choice == DimChoice::Main;
+        }
+        out << "Real setup: main=" << mains << " pending=" << pending
+            << " unidentified=" << actual.size() - mains - pending << "\n";
+        expect(ok && mains <= 1 && probeMatches(early, actual), "connected display setup and first-launch identity");
+    }
     for (auto &d : screens) {
         out << (d.instance.empty() ? "DDC / software" : "WMI") << " brightness=" << d.range[Light].value
             << " DDC_error=" << d.range[Light].error << " cloned=" << d.clone << " SDR=" << d.range[Sdr].value
